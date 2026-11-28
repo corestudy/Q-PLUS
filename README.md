@@ -1,0 +1,106 @@
+# Q-PLUS
+
+> 跨发行版 Linux VPS 一键代理与安全维护管理脚本（`sing-box` / `AdGuardHome` / `Teleproxy`）
+
+Q-PLUS 提供交互式终端面板，自动适配主流 Linux 发行版的包管理器与服务管理器（`systemd` / `OpenRC`），集成多协议代理部署、去广告 DNS 与看门狗、Telegram MTProto 代理、系统安全补丁、漏洞扫描、自动 Swap 配置以及统一日志查看。
+
+---
+
+## 一键部署
+
+使用具有 `root` 或 `sudo` 权限的账号运行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o q-plus.sh && sudo bash q-plus.sh
+```
+
+或使用 `wget`：
+
+```bash
+wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh && sudo bash q-plus.sh
+```
+
+> 首次运行后，脚本会自动安装快捷命令，后续在终端直接输入 `q` 或 `Q` 即可再次唤起管理面板。
+
+---
+
+## 系统兼容性
+
+| 类别 | 支持范围 |
+| :--- | :--- |
+| **发行版** | Debian / Ubuntu / CentOS / Rocky / Alma / Fedora / Alpine / Arch / openSUSE |
+| **包管理器** | `apt` / `dnf` / `yum` / `apk` / `pacman` / `zypper` |
+| **服务管理** | `systemd` / `OpenRC` |
+| **CPU 架构** | `amd64` (`x86_64`) / `arm64` (`aarch64`) / `armv7` / `386` / `s390x` |
+
+---
+
+## 核心功能
+
+### 1. sing-box 多协议代理（官方 SagerNet 内核）
+- 自动拉取 [SagerNet/sing-box](https://github.com/SagerNet/sing-box) 最新稳定版，支持多架构。
+- 一键生成三协议入站（自动避让已占用端口，自动放行 `ufw` / `firewalld`）：
+  - **VLESS-Reality**（TCP，`xtls-rprx-vision`，SNI `www.iij.ad.jp`）
+  - **Hysteria2**（UDP，自签 P-256 证书 + `pinSHA256`，伪装 `https://bing.com`）
+  - **TUIC v5**（UDP，BBR 拥塞控制，ALPN `h3`）
+- 自动生成分享链接并保存至 `/etc/sing-box/url.txt`（`600` 权限），支持彻底卸载与日志轮转（`logrotate`）。
+
+### 2. AdGuardHome 去广告 DNS + 自动看门狗
+- DNS 仅监听本地 `127.0.0.1:5353`，避免暴露开放递归 DNS。
+- 内置关键域名白名单（GitHub、GHCR、各发行版软件源、Cloudflare 等），防止规则误杀系统与软件更新。
+- 自动订阅 `adblockdns.txt` + `anti-AD`，订阅前后执行域名解析自检，异常自动回滚，并清理重复默认规则节省内存。
+- **DNS 看门狗**：每分钟巡检，AdGuardHome 连续 3 次无响应时自动尝试重启；若仍不可用，自动将 `sing-box` 切回系统 DNS，待恢复后再自动切回。
+
+### 3. Teleproxy（Telegram MTProto，Docker 部署）
+- 使用官方轻量 Docker 镜像（`ghcr.io/teleproxy/teleproxy:latest`，备用 `rkline0x/teleproxy:latest`），支持 Direct-to-DC 与 Fake-TLS 伪装（默认 `www.cloudflare.com`）。
+- 自动生成 `tg://` 与 `https://t.me/proxy` 连接链接，统计与二维码接口默认仅绑定 `127.0.0.1`。
+
+### 4. 系统安全维护与小内存优化
+- **自动安全补丁**：按发行版启用原生安全更新（`unattended-upgrades` + `needrestart` / `dnf-automatic` / `yum-cron` / `apk` / `zypper` / 可选 `pacman`）。
+- **漏洞与安全更新扫描**：Debian 自动使用 `debsecan --only-fixed`，其他发行版查询对应安全公告源，报告输出至 `/var/log/sb-vuln-scan.log`。
+- **自动 Swap**：根据物理内存自动推荐大小（上限 2 GiB，保留至少 1 GiB 根分区空间），兼容 Btrfs，配置 `vm.swappiness=20` 并写入 `/etc/fstab`。
+
+### 5. 每周自动更新（带失败回滚）
+- 支持自定义每周日更新时间（默认 `04:00`），通过文件锁防止维护任务并发。
+- `sing-box` 升级前先执行配置兼容性检查（`sing-box check`），重启失败自动回滚；`Teleproxy` 镜像重建失败自动恢复旧容器；`AdGuardHome` 通过官方 API 更新并自动备份配置。
+
+### 6. 集中日志查看
+- 菜单内置日志中心，统一查看 `sing-box`（支持实时滚动）、`AdGuardHome`、`Teleproxy`、软件自动更新、DNS 看门狗、系统安全补丁与漏洞扫描报告。
+
+---
+
+## 菜单功能一览
+
+| 编号 | 功能 |
+| :--- | :--- |
+| `1` – `3` | 安装 / 彻底卸载 `sing-box`、查看节点链接 |
+| `4` – `6`、`19` | 开启系统自动打补丁、立即升级系统、扫描漏洞、自动配置 Swap |
+| `7` – `10` | 开启/修改/关闭每周软件自动更新、立即更新 `sing-box` / `AdGuardHome` |
+| `11` – `13` | 安装并接入 `AdGuardHome`、订阅/校验去广告规则、卸载 `AdGuardHome` |
+| `14` – `17` | 部署 `Teleproxy`、查看链接与二维码、更新镜像、卸载 `Teleproxy` |
+| `18` | 查看各服务运行日志、更新日志与漏洞报告 |
+
+---
+
+## 主要文件与日志路径
+
+| 路径 | 说明 |
+| :--- | :--- |
+| `/usr/local/bin/q-plus.sh`（软链 `q` / `Q`） | 脚本本体与快捷命令 |
+| `/etc/sing-box/` | `sing-box` 程序、分文件配置（`conf/`）、DNS 模板（`dns-tpl/`）、节点链接（`url.txt`） |
+| `/opt/AdGuardHome/` | AdGuardHome 程序、配置及 API 凭据（`.agh.curlrc`，权限 `600`） |
+| `/etc/teleproxy/` | Teleproxy Docker 环境配置（`docker.env`）与连接链接（`url.txt`） |
+| `/usr/local/lib/sb/` | 自动更新脚本（`autoupdate.sh`）与 DNS 看门狗脚本（`dns-watchdog.sh`） |
+| `/var/log/sing-box/sing-box.log` | `sing-box` 运行日志 |
+| `/var/log/sb-autoupdate.log` | 每周软件自动更新日志 |
+| `/var/log/sb-dns.log` | DNS 看门狗切换日志 |
+| `/var/log/sb-vuln-scan.log` | 系统漏洞 / 安全更新扫描报告 |
+
+---
+
+## 使用注意事项
+
+1. **云厂商安全组**：脚本会自动放行系统内的 `ufw` / `firewalld`，若服务器位于阿里云、AWS、Oracle Cloud 等带外层防火墙的平台，请在控制台手动放行输出提示的 TCP/UDP 端口。
+2. **AdGuardHome Web 管理端口安全**：管理面板默认监听 HTTP 明文 `3000` 端口。初始化时请设置强密码；如无需公网直连，建议在安全组中封禁 `3000` 端口并改用 SSH 隧道访问（`ssh -L 3000:127.0.0.1:3000 root@<服务器IP>`）。
+3. **小内存 VPS 提示**：启用 AdGuardHome 并加载两份去广告规则（约 34 万条）会增加内存占用，建议 512MB–1GB 内存机器先使用菜单 `19` 开启 Swap。
+4. **内核更新**：系统安全补丁若包含 Linux 内核更新，需手动执行 `reboot` 后生效。

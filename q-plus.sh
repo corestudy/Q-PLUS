@@ -1,0 +1,2244 @@
+#!/usr/bin/env bash
+# ============================================================================
+# q-plus.sh  —  Q-PLUS (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+#
+# 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
+# Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
+#   * sing-box    : VLESS-Reality / Hysteria2 / TUIC v5 (SagerNet 官方内核, 无 Argo)
+#   * 系统补丁    : 各发行版原生自动安全更新 + 漏洞/安全更新扫描 (Debian 用 debsecan)
+#   * 软件自动更新: 每周日自定义时间自动更新 sing-box / AdGuardHome / Teleproxy (失败回滚)
+#   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353) + adblockdns.txt + anti-AD
+#                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
+#   * Teleproxy   : Telegram MTProto Docker 容器部署 (Direct-to-DC + Fake-TLS, ~8MB)
+#   * 日志查看    : 集中查看各服务运行日志、自动更新日志与漏洞报告 (不依赖特定发行版)
+#
+# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q 唤起菜单)
+# ============================================================================
+export LANG=C.UTF-8
+export DEBIAN_FRONTEND=noninteractive
+
+# ----------------------------- 常量 -----------------------------------------
+SHORTCUT_BIN=/usr/local/bin/q-plus.sh
+WORK_DIR=/etc/sing-box
+CONF_DIR=$WORK_DIR/conf
+TPL_DIR=$WORK_DIR/dns-tpl
+SB_BIN=$WORK_DIR/sing-box
+SB_LOG_DIR=/var/log/sing-box
+SB_LOG=$SB_LOG_DIR/sing-box.log
+URL_FILE=$WORK_DIR/url.txt
+STATE=$WORK_DIR/state.env
+
+LIB_DIR=/usr/local/lib/sb
+SCHED_ENV=$LIB_DIR/schedule.env
+UPD_LOG=/var/log/sb-autoupdate.log
+DNS_LOG=/var/log/sb-dns.log
+VULN_LOG=/var/log/sb-vuln-scan.log
+OS_UPD_LOG=/var/log/sb-os-upgrade.log
+
+AGH_DIR=/opt/AdGuardHome
+AGH_CURLRC=$AGH_DIR/.agh.curlrc
+AGH_ENV=$AGH_DIR/.agh.env
+AGH_INSTALL_URL=https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh
+
+TP_DIR=/etc/teleproxy
+TP_DATA_DIR=$TP_DIR/data
+TP_ENV=$TP_DIR/docker.env
+TP_URL_FILE=$TP_DIR/url.txt
+TP_NAME=teleproxy
+TP_IMAGE_DEFAULT=ghcr.io/teleproxy/teleproxy:latest
+
+REALITY_SNI=www.iij.ad.jp
+
+# AdGuardHome 订阅的去广告规则 (名称|地址)
+AGH_LISTS=(
+    "adblockfilters (adblockdns)|https://raw.githubusercontent.com/217heidai/adblockfilters/main/rules/adblockdns.txt"
+    "anti-AD|https://anti-ad.net/easylist.txt"
+)
+
+# 可被状态文件覆盖的默认值
+AGH_DNS_PORT=5353
+AGH_WEB_PORT=3000
+DNS_STRATEGY=prefer_ipv4
+UPDATE_TIME=04:00
+
+# ----------------------------- 输出/交互 (适配深色与浅色终端) ---------------
+C_RST='\033[0m'
+C_BOLD='\033[1m'
+C_DIM='\033[2m'
+C_BLUE='\033[1;34m'
+C_FRAME='\033[0;34m'
+C_CYAN='\033[1;36m'
+C_GREEN='\033[1;32m'
+C_YELLOW='\033[1;33m'
+C_RED='\033[1;31m'
+
+red()     { printf '\033[1;31m%s\033[0m\n' "$*"; }
+green()   { printf '\033[1;32m%s\033[0m\n' "$*"; }
+yellow()  { printf '\033[1;33m%s\033[0m\n' "$*"; }
+purple()  { printf '\033[1;35m%s\033[0m\n' "$*"; }
+skyblue() { printf '\033[1;36m%s\033[0m\n' "$*"; }
+
+# 单列左侧树形卡片组件 (不依赖等宽 CJK 字体, 深浅背景均清晰)
+ui_top()   { printf " ${C_FRAME}┌─${C_RST} ${C_BLUE}%s${C_RST} ${C_DIM}%s${C_RST}\n" "$1" "${2:-}"; }
+ui_grp()   { printf " ${C_FRAME}│${C_RST}\n ${C_FRAME}├─${C_RST} ${C_BLUE}%s${C_RST} ${C_DIM}%s${C_RST}\n" "$1" "${2:-}"; }
+ui_end()   { printf " ${C_FRAME}└────────────────────────────────────────────────────────${C_RST}\n"; }
+ui_opt() { # ui_opt 编号 标题 [说明] [danger|muted]
+    local n=$1 title=$2 desc=${3:-} style=${4:-} nc=$C_CYAN tc=$C_RST
+    case $style in
+        danger) nc=$C_RED; tc=$C_RED ;;
+        muted)  nc=$C_DIM; tc=$C_DIM ;;
+    esac
+    printf " ${C_FRAME}│${C_RST}  ${nc}%2s.${C_RST} ${tc}%s${C_RST}" "$n" "$title"
+    [ -n "$desc" ] && printf "  ${C_DIM}— %s${C_RST}" "$desc"
+    printf '\n'
+}
+ui_dot_on()  { printf "${C_GREEN}●${C_RST}"; }
+ui_dot_off() { printf "${C_YELLOW}○${C_RST}"; }
+ui_dot_dim() { printf "${C_DIM}○${C_RST}"; }
+
+ask_yn() { # ask_yn "提示 [Y/n]" 默认(y|n)
+    local a
+    read -rp "$1 " a
+    a=${a:-$2}
+    [[ $a =~ ^[Yy]$ ]]
+}
+
+pause() { read -rp "按回车返回..." _; }
+
+AGH_TMP=$(mktemp)
+trap 'rm -f "$AGH_TMP"' EXIT
+
+# ----------------------------- 通用工具函数 ---------------------------------
+get_hostname() {
+    local h=""
+    [ -r /etc/hostname ] && h=$(head -n 1 /etc/hostname | tr -d '[:space:]')
+    [ -z "$h" ] && h=$(uname -n 2>/dev/null || echo vps)
+    echo "$h"
+}
+
+# 纯 bash 将 ASCII 域名转为小写十六进制 (不依赖 od / xxd / hexdump)
+str_to_hex() {
+    local s=$1 i c out=""
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        printf -v out '%s%02x' "$out" "'$c"
+    done
+    printf '%s\n' "$out"
+}
+
+# 跨发行版监听端口检测 (兼容 GNU/BusyBox ss 与 netstat)
+port_in_use() { # port proto(tcp|udp)
+    local p=$1 t=${2:0:1}
+    if command -v ss >/dev/null 2>&1; then
+        ss -ln"$t" 2>/dev/null | awk 'NR>1{print $4}' | grep -Eq "[:.]$p\$"
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -ln"$t" 2>/dev/null | awk 'NR>2{print $4}' | grep -Eq "[:.]$p\$"
+    else
+        return 1
+    fi
+}
+
+list_listening() { # list_listening [grep_pattern]
+    local pat=${1:-.}
+    if command -v ss >/dev/null 2>&1; then
+        ss -tulnp 2>/dev/null | grep -E "$pat" || ss -tuln 2>/dev/null | grep -E "$pat" || true
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -tulnp 2>/dev/null | grep -E "$pat" || netstat -tuln 2>/dev/null | grep -E "$pat" || true
+    fi
+}
+
+# 纯 bash 随机选空闲端口 (不依赖 shuf)
+USED_PORTS=" "
+pick_port() { # pick_port 变量名 proto
+    local __v=$1 proto=$2 p
+    while :; do
+        p=$((10000 + ((RANDOM << 15 | RANDOM) % 50001)))
+        if ! port_in_use "$p" "$proto" && [[ $USED_PORTS != *" $p "* ]]; then
+            USED_PORTS+="$p "
+            printf -v "$__v" '%s' "$p"
+            return
+        fi
+    done
+}
+
+# 通用随机字母数字串 (仅依赖 /dev/urandom 或 openssl)
+rand_alnum() {
+    local n=${1:-20} s=""
+    if command -v openssl >/dev/null 2>&1; then
+        s=$(openssl rand -base64 $((n * 2)) 2>/dev/null | tr -dc 'A-Za-z0-9' | cut -c1-"$n")
+    fi
+    if [ "${#s}" -lt "$n" ]; then
+        s=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c "$n")
+    fi
+    echo "$s"
+}
+
+rand_hex16() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 16 2>/dev/null && return 0
+    fi
+    od -An -tx1 -N 16 /dev/urandom 2>/dev/null | tr -d ' \n'
+    echo
+}
+
+# 通用 DNS A 记录查询 (优先 dig, 回退 nslookup)
+dns_query_a() { # dns_query_a domain port
+    local d=$1 p=$2
+    if command -v dig >/dev/null 2>&1; then
+        dig +time=3 +tries=2 +short @127.0.0.1 -p "$p" "$d" A 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1
+    elif command -v nslookup >/dev/null 2>&1; then
+        nslookup -port="$p" "$d" 127.0.0.1 2>/dev/null | awk '/^Address/{a=$2} END{if(a ~ /^[0-9]+\./ && a != "127.0.0.1") print a}'
+    fi
+}
+
+dns_probe_agh() { # dns_probe_agh port
+    local p=$1
+    if command -v dig >/dev/null 2>&1; then
+        dig +time=3 +tries=1 +noall +comments @127.0.0.1 -p "$p" www.cloudflare.com A 2>/dev/null | grep -q 'status: NOERROR'
+    else
+        [ -n "$(dns_query_a www.cloudflare.com "$p")" ]
+    fi
+}
+
+# ----------------------------- 环境与发行版检测 -----------------------------
+check_env() {
+    [[ $EUID -eq 0 ]] || { red "请使用 root 运行 (sudo -i 或 su -)"; exit 1; }
+    OS_ID=unknown; OS_CODENAME=""; OS_PRETTY="Linux"
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        OS_ID=${ID:-unknown}
+        OS_CODENAME=${VERSION_CODENAME:-}
+        OS_PRETTY=${PRETTY_NAME:-$OS_ID}
+    fi
+
+    if command -v apt-get >/dev/null 2>&1; then PKG_MGR=apt
+    elif command -v dnf >/dev/null 2>&1; then PKG_MGR=dnf
+    elif command -v yum >/dev/null 2>&1; then PKG_MGR=yum
+    elif command -v apk >/dev/null 2>&1; then PKG_MGR=apk
+    elif command -v pacman >/dev/null 2>&1; then PKG_MGR=pacman
+    elif command -v zypper >/dev/null 2>&1; then PKG_MGR=zypper
+    else red "未检测到受支持的包管理器 (apt/dnf/yum/apk/pacman/zypper)"; exit 1
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        INIT_SYS=systemd
+    elif command -v rc-service >/dev/null 2>&1; then
+        INIT_SYS=openrc
+    else
+        red "未检测到受支持的服务管理器 (需要 systemd 或 OpenRC)"; exit 1
+    fi
+}
+
+# ----------------------------- 通用包管理封装 -------------------------------
+PKG_UPDATED=0
+pkg_update() {
+    [ "$PKG_UPDATED" -eq 1 ] && return 0
+    case $PKG_MGR in
+        apt)    apt-get update -qq || yellow "apt update 失败, 继续尝试安装" ;;
+        dnf)    dnf -q makecache || true ;;
+        yum)    yum -q makecache || true ;;
+        apk)    apk update -q || yellow "apk update 失败, 继续尝试安装" ;;
+        pacman) pacman -Sy --noconfirm >/dev/null || yellow "pacman -Sy 失败, 继续尝试安装" ;;
+        zypper) zypper --non-interactive refresh >/dev/null 2>&1 || true ;;
+    esac
+    PKG_UPDATED=1
+}
+
+pkg_install_raw() {
+    pkg_update
+    case $PKG_MGR in
+        apt)    apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-confold "$@" >/dev/null ;;
+        dnf)    dnf install -y -q "$@" >/dev/null ;;
+        yum)    yum install -y -q "$@" >/dev/null ;;
+        apk)    apk add --no-cache -q "$@" >/dev/null ;;
+        pacman) pacman -S --noconfirm --needed "$@" >/dev/null ;;
+        zypper) zypper --non-interactive install --no-recommends "$@" >/dev/null ;;
+    esac
+}
+
+# 逻辑包名映射: curl ca-certificates openssl jq tar iproute dnsutils
+pkg_install() {
+    local mapped=() p
+    for p in "$@"; do
+        case $p in
+            iproute)
+                case $PKG_MGR in
+                    dnf|yum) mapped+=(iproute) ;;
+                    *)       mapped+=(iproute2) ;;
+                esac ;;
+            dnsutils)
+                case $PKG_MGR in
+                    apt)     pkg_install_raw bind9-dnsutils 2>/dev/null || pkg_install_raw dnsutils; continue ;;
+                    dnf|yum|zypper) mapped+=(bind-utils) ;;
+                    apk)     mapped+=(bind-tools) ;;
+                    pacman)  mapped+=(bind) ;;
+                esac ;;
+            *) mapped+=("$p") ;;
+        esac
+    done
+    [ "${#mapped[@]}" -gt 0 ] && pkg_install_raw "${mapped[@]}"
+    return 0
+}
+
+# ----------------------------- 通用服务管理封装 -----------------------------
+svc_is_active() {
+    local s=$1
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl is-active --quiet "$s" 2>/dev/null
+    else
+        rc-service "$s" status >/dev/null 2>&1
+    fi
+}
+
+svc_status_text() {
+    svc_is_active "$1" && echo "active" || echo "inactive"
+}
+
+svc_restart() {
+    local s=$1
+    if [ "$INIT_SYS" = systemd ]; then systemctl restart "$s"
+    else rc-service "$s" restart; fi
+}
+
+svc_enable_now() {
+    local s=$1
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl enable --now "$s" >/dev/null 2>&1
+    else
+        rc-update add "$s" default >/dev/null 2>&1
+        rc-service "$s" start >/dev/null 2>&1
+    fi
+}
+
+svc_disable_now() {
+    local s=$1
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl disable --now "$s" >/dev/null 2>&1 || true
+    else
+        rc-service "$s" stop >/dev/null 2>&1 || true
+        rc-update del "$s" default >/dev/null 2>&1 || true
+    fi
+}
+
+# ----------------------------- 状态读写 -------------------------------------
+load_state() {
+    # shellcheck disable=SC1090
+    [ -f "$STATE" ] && . "$STATE"
+    # shellcheck disable=SC1090
+    [ -f "$AGH_ENV" ] && . "$AGH_ENV"
+    # shellcheck disable=SC1090
+    [ -f "$SCHED_ENV" ] && . "$SCHED_ENV"
+    return 0
+}
+
+kv_set() { # kv_set FILE KEY VALUE [MODE]
+    local f=$1 k=$2 v=$3 m=${4:-} tmp
+    mkdir -p "$(dirname "$f")"
+    tmp=$(mktemp)
+    [ -f "$f" ] && grep -v "^${k}=" "$f" >"$tmp" 2>/dev/null || true
+    printf '%s=%s\n' "$k" "$v" >>"$tmp"
+    mv -f "$tmp" "$f"
+    [ -n "$m" ] && chmod "$m" "$f"
+}
+
+set_state()   { kv_set "$STATE" "$1" "$2"; }
+set_agh_env() { kv_set "$AGH_ENV" "$1" "$2" 600; }
+
+get_ip() {
+    local ip=""
+    ip=$(curl -4 -fsS -m 5 https://api.ipify.org 2>/dev/null) || ip=$(curl -4 -fsS -m 5 https://ipv4.icanhazip.com 2>/dev/null) || true
+    ip=${ip//[$'\r\n ']/}
+    if [ -z "$ip" ]; then
+        ip=$(curl -6 -fsS -m 5 https://api64.ipify.org 2>/dev/null) || true
+        ip=${ip//[$'\r\n ']/}
+        [ -n "$ip" ] && ip="[$ip]"
+    fi
+    echo "$ip"
+}
+
+open_ports() { # 参数: 端口/协议 ...
+    local r
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        for r in "$@"; do ufw allow "$r" >/dev/null 2>&1; done
+        green "ufw 已放行: $*"
+    elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
+        for r in "$@"; do firewall-cmd --permanent --add-port="$r" >/dev/null 2>&1; done
+        firewall-cmd --reload >/dev/null 2>&1
+        green "firewalld 已放行: $*"
+    else
+        yellow "未检测到已启用的 ufw/firewalld, 系统内不修改防火墙。"
+    fi
+    yellow "若云厂商控制台有安全组/防火墙, 请手动放行: $*"
+}
+
+# 解析用户输入的时间: 空 -> 默认; 0-23 -> HH:00; H:MM / HH:MM -> HH:MM
+parse_time() {
+    local inp=${1:-} def=${2:-04:00} h m
+    if [ -z "$inp" ]; then
+        echo "$def"; return 0
+    fi
+    if [[ $inp =~ ^[0-9]{1,2}$ ]]; then
+        h=$((10#$inp))
+        if [ "$h" -ge 0 ] && [ "$h" -le 23 ]; then
+            printf '%02d:00\n' "$h"; return 0
+        fi
+    elif [[ $inp =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+        h=$((10#${BASH_REMATCH[1]}))
+        m=$((10#${BASH_REMATCH[2]}))
+        if [ "$h" -ge 0 ] && [ "$h" -le 23 ] && [ "$m" -ge 0 ] && [ "$m" -le 59 ]; then
+            printf '%02d:%02d\n' "$h" "$m"; return 0
+        fi
+    fi
+    return 1
+}
+
+# OpenRC / cron 通用定时任务读写 (按标记行精确替换)
+cron_set() { # cron_set TAG "EXPR CMD"
+    local tag=$1 entry=$2 tmp
+    tmp=$(mktemp)
+    (crontab -l 2>/dev/null || true) | grep -vE "# (sb|q)-plus:${tag}$" >"$tmp"
+    printf '%s # q-plus:%s\n' "$entry" "$tag" >>"$tmp"
+    crontab "$tmp" && rm -f "$tmp"
+    if [ "$INIT_SYS" = openrc ]; then
+        svc_enable_now crond 2>/dev/null || svc_enable_now cron 2>/dev/null || true
+    fi
+}
+
+cron_del() { # cron_del TAG
+    local tag=$1 tmp
+    command -v crontab >/dev/null 2>&1 || return 0
+    tmp=$(mktemp)
+    (crontab -l 2>/dev/null || true) | grep -vE "# (sb|q)-plus:${tag}$" >"$tmp"
+    crontab "$tmp" 2>/dev/null || true
+    rm -f "$tmp"
+}
+
+cron_has() {
+    command -v crontab >/dev/null 2>&1 && (crontab -l 2>/dev/null || true) | grep -qE "# (sb|q)-plus:${1}$"
+}
+
+# ============================================================================
+# 辅助脚本 (写入 /usr/local/lib/sb, 供定时器/cron 与菜单共用, 跨发行版通用)
+# ============================================================================
+ensure_helpers() {
+    load_state
+    mkdir -p "$LIB_DIR"
+
+    # ---- 1. 软件更新 (sing-box / AdGuardHome / Teleproxy Docker) + 漏洞扫描 --
+    cat >"$LIB_DIR/autoupdate.sh" <<'HELPER_EOF'
+#!/usr/bin/env bash
+# sb-autoupdate: sing-box / AdGuardHome / Teleproxy(Docker) 更新 + 漏洞扫描
+# 跨发行版通用 (systemd / OpenRC, apt / dnf / yum / apk / pacman / zypper)
+export DEBIAN_FRONTEND=noninteractive LANG=C
+WORK_DIR=/etc/sing-box
+CONF_DIR=$WORK_DIR/conf
+SB_BIN=$WORK_DIR/sing-box
+AGH_DIR=/opt/AdGuardHome
+CURLRC=$AGH_DIR/.agh.curlrc
+AGH_ENV=$AGH_DIR/.agh.env
+TP_ENV=/etc/teleproxy/docker.env
+TP_DATA_DIR=/etc/teleproxy/data
+TP_NAME=teleproxy
+UPD_LOG=/var/log/sb-autoupdate.log
+VULN_LOG=/var/log/sb-vuln-scan.log
+AGH_WEB_PORT=3000
+[ -f "$WORK_DIR/state.env" ] && . "$WORK_DIR/state.env"
+[ -f "$AGH_ENV" ] && . "$AGH_ENV"
+[ ! -f "$CURLRC" ] && [ -f "$WORK_DIR/agh.curlrc" ] && CURLRC=$WORK_DIR/agh.curlrc
+
+log() {
+    local line="[$(date '+%F %T')] $*"
+    echo "$line"
+    echo "$line" >>"$UPD_LOG" 2>/dev/null || true
+    command -v logger >/dev/null 2>&1 && logger -t sb-autoupdate -- "$*" 2>/dev/null || true
+}
+
+trim_log() {
+    if [ -f "$UPD_LOG" ] && [ "$(wc -l <"$UPD_LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
+        tail -n 400 "$UPD_LOG" >"$UPD_LOG.tmp" && mv -f "$UPD_LOG.tmp" "$UPD_LOG"
+    fi
+}
+
+# 通用互斥锁 (有 flock 用 flock, 否则用原子目录锁)
+LOCK_DIR=/run/sb-maint.lock.d
+if command -v flock >/dev/null 2>&1; then
+    exec 9>/run/sb-maint.lock
+    flock -w 900 9 || { log "另一个维护任务正在运行, 退出"; exit 0; }
+else
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo 0)
+        if [ "$old_pid" -gt 0 ] && kill -0 "$old_pid" 2>/dev/null; then
+            log "另一个维护任务正在运行 (PID $old_pid), 退出"; exit 0
+        fi
+        rm -rf "$LOCK_DIR" && mkdir "$LOCK_DIR" || exit 0
+    fi
+    echo $$ >"$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+fi
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then INIT_SYS=systemd
+elif command -v rc-service >/dev/null 2>&1; then INIT_SYS=openrc
+else INIT_SYS=unknown; fi
+
+svc_active() {
+    if [ "$INIT_SYS" = systemd ]; then systemctl is-active --quiet "$1" 2>/dev/null
+    elif [ "$INIT_SYS" = openrc ]; then rc-service "$1" status >/dev/null 2>&1
+    else return 1; fi
+}
+
+svc_restart() {
+    if [ "$INIT_SYS" = systemd ]; then systemctl restart "$1"
+    elif [ "$INIT_SYS" = openrc ]; then rc-service "$1" restart; fi
+}
+
+# 通用版本比较 ($1 > $2 返回 0, 不依赖 GNU sort -V)
+ver_gt() {
+    awk -v a="$1" -v b="$2" 'BEGIN{
+        na=split(a,va,"[.-]"); nb=split(b,vb,"[.-]"); n=(na>nb?na:nb)
+        for(i=1;i<=n;i++){ x=va[i]+0; y=vb[i]+0; if(x>y) exit 0; if(x<y) exit 1 }
+        exit 1
+    }'
+}
+
+case "$(uname -m)" in
+    x86_64|amd64)  ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    armv7l)        ARCH=armv7 ;;
+    i386|i686)     ARCH=386 ;;
+    s390x)         ARCH=s390x ;;
+    *) log "不支持的架构: $(uname -m)"; exit 1 ;;
+esac
+
+cur_ver() { "$SB_BIN" version 2>/dev/null | awk 'NR==1{print $3}'; }
+
+update_core() { # install | update
+    local mode=${1:-update} json ver url cur tmp new
+    if [ "$mode" = update ] && [ ! -x "$SB_BIN" ]; then
+        log "sing-box 未安装, 跳过"; return 0
+    fi
+    json=$(curl -fsSL --retry 3 -m 30 -H 'Accept: application/vnd.github+json' \
+        https://api.github.com/repos/SagerNet/sing-box/releases/latest) \
+        || { log "无法获取 sing-box 最新版本信息"; return 1; }
+    ver=$(jq -r '.tag_name // empty' <<<"$json"); ver=${ver#v}
+    url=$(jq -r --arg s "linux-${ARCH}.tar.gz" \
+        '[.assets[].browser_download_url | select(endswith($s))][0] // empty' <<<"$json")
+    if [ -z "$ver" ] || [ -z "$url" ]; then log "解析 sing-box 版本信息失败"; return 1; fi
+
+    if [ "$mode" = update ]; then
+        cur=$(cur_ver)
+        if [ "$cur" = "$ver" ]; then log "sing-box 已是最新 ($cur)"; return 0; fi
+        if ! ver_gt "$ver" "$cur"; then
+            log "当前版本 $cur 不低于最新稳定版 $ver, 跳过"; return 0
+        fi
+    fi
+
+    tmp=$(mktemp -d) || return 1
+    if ! curl -fsSL --retry 3 -m 300 -o "$tmp/sb.tgz" "$url" || ! tar -xzf "$tmp/sb.tgz" -C "$tmp"; then
+        log "下载/解压 sing-box $ver 失败"; rm -rf "$tmp"; return 1
+    fi
+    new=$(find "$tmp" -type f -name sing-box | head -n 1)
+    if [ -z "$new" ] || ! chmod 755 "$new" || ! "$new" version >/dev/null 2>&1; then
+        log "新内核无法运行"; rm -rf "$tmp"; return 1
+    fi
+
+    if [ "$mode" = install ]; then
+        mkdir -p "$WORK_DIR"
+        cp -f "$new" "$SB_BIN" && chmod 755 "$SB_BIN"
+        rm -rf "$tmp"
+        log "sing-box $ver 安装完成"; return 0
+    fi
+
+    if ! "$new" check -C "$CONF_DIR" >/dev/null 2>&1; then
+        log "新内核 $ver 与现有配置不兼容 (check 失败), 放弃升级, 仍使用 $cur"
+        rm -rf "$tmp"; return 1
+    fi
+    cp -p "$SB_BIN" "$SB_BIN.bak"
+    cp -f "$new" "$SB_BIN.new" && chmod 755 "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN"
+    rm -rf "$tmp"
+    svc_restart sing-box; sleep 6
+    if svc_active sing-box; then
+        log "sing-box 已从 $cur 升级到 $ver (旧版本备份: $SB_BIN.bak)"
+    else
+        log "升级后服务异常, 回滚到 $cur"
+        mv -f "$SB_BIN.bak" "$SB_BIN"; svc_restart sing-box
+        return 1
+    fi
+}
+
+agh_get() { curl -fsS -K "$CURLRC" -m 15 "http://127.0.0.1:${AGH_WEB_PORT}/control$1" 2>/dev/null; }
+
+update_agh() {
+    if [ ! -x "$AGH_DIR/AdGuardHome" ] || [ ! -f "$CURLRC" ]; then log "AdGuardHome 未安装或无凭据, 跳过"; return 0; fi
+    local base="http://127.0.0.1:${AGH_WEB_PORT}/control" info new can cur v i
+    info=$(curl -fsS -K "$CURLRC" -m 60 -H 'Content-Type: application/json' \
+        -d '{"recheck_now":true}' "$base/version.json") \
+        || { log "AdGuardHome API 不可用, 跳过"; return 1; }
+    new=$(jq -r '.new_version // empty' <<<"$info")
+    can=$(jq -r '.can_autoupdate // false' <<<"$info")
+    cur=$(agh_get /status | jq -r '.version // empty')
+    if [ -z "$new" ] || [ "$new" = "$cur" ]; then log "AdGuardHome 已是最新 ($cur)"; return 0; fi
+    if [ "$can" != true ]; then log "AdGuardHome 有新版本 $new, 但不支持自动更新, 请手动处理"; return 0; fi
+    cp -p "$AGH_DIR/AdGuardHome.yaml" "$AGH_DIR/AdGuardHome.yaml.bak" 2>/dev/null || true
+    log "AdGuardHome $cur -> $new 更新中 (配置已备份为 AdGuardHome.yaml.bak)"
+    curl -fsS -K "$CURLRC" -m 300 -X POST "$base/update" >/dev/null || { log "AdGuardHome 更新请求失败"; return 1; }
+    for i in $(seq 1 40); do
+        sleep 3
+        v=$(agh_get /status | jq -r '.version // empty')
+        if [ -n "$v" ] && [ "$v" != "$cur" ]; then log "AdGuardHome 已更新到 $v"; return 0; fi
+    done
+    log "更新后 AdGuardHome 长时间未恢复, 请检查服务状态 (DNS 看门狗会临时切回系统 DNS)"
+    return 1
+}
+
+update_teleproxy() {
+    if [ ! -f "$TP_ENV" ] || ! command -v docker >/dev/null 2>&1; then
+        log "Teleproxy (Docker) 未安装, 跳过"; return 0
+    fi
+    local TP_IMAGE="" TP_PORT="" TP_STATS_PORT="" TP_SECRET="" TP_EE_DOMAIN="" TP_EXT_IP=""
+    # shellcheck disable=SC1090
+    . "$TP_ENV"
+    [ -n "$TP_IMAGE" ] || TP_IMAGE=ghcr.io/teleproxy/teleproxy:latest
+    if ! docker inspect "$TP_NAME" >/dev/null 2>&1; then
+        log "未找到容器 $TP_NAME, 跳过"; return 0
+    fi
+    local old_id new_id
+    old_id=$(docker inspect -f '{{.Image}}' "$TP_NAME" 2>/dev/null)
+    if ! docker pull "$TP_IMAGE" >/dev/null 2>&1; then
+        log "拉取 Teleproxy 镜像 ($TP_IMAGE) 失败, 保持现有容器"; return 1
+    fi
+    new_id=$(docker image inspect -f '{{.Id}}' "$TP_IMAGE" 2>/dev/null)
+    if [ -n "$old_id" ] && [ "$old_id" = "$new_id" ]; then
+        log "Teleproxy 镜像已是最新 (${new_id:7:12})"; return 0
+    fi
+
+    log "Teleproxy 发现新镜像 (${old_id:7:12} -> ${new_id:7:12}), 重建容器中 ..."
+    docker rm -f "${TP_NAME}-old" >/dev/null 2>&1 || true
+    docker stop "$TP_NAME" >/dev/null 2>&1 || true
+    docker rename "$TP_NAME" "${TP_NAME}-old" >/dev/null 2>&1 || { log "重命名旧容器失败"; docker start "$TP_NAME" >/dev/null 2>&1; return 1; }
+
+    local args=(
+        -d --name "$TP_NAME"
+        --restart unless-stopped
+        --log-opt max-size=5m --log-opt max-file=2
+        -p "${TP_PORT}:443"
+        -p "127.0.0.1:${TP_STATS_PORT}:8888"
+        -v "${TP_DATA_DIR}:/opt/teleproxy/data"
+        -e "PORT=443"
+        -e "EXTERNAL_PORT=${TP_PORT}"
+        -e "STATS_PORT=8888"
+        -e "DIRECT_MODE=true"
+        -e "WORKERS=1"
+        -e "SECRET=${TP_SECRET}"
+    )
+    [ -n "$TP_EE_DOMAIN" ] && args+=(-e "EE_DOMAIN=${TP_EE_DOMAIN}")
+    [ -n "$TP_EXT_IP" ]    && args+=(-e "EXTERNAL_IP=${TP_EXT_IP}")
+
+    if docker run "${args[@]}" "$TP_IMAGE" >/dev/null 2>&1; then
+        sleep 4
+        if [ "$(docker inspect -f '{{.State.Running}}' "$TP_NAME" 2>/dev/null)" = "true" ]; then
+            docker rm -f "${TP_NAME}-old" >/dev/null 2>&1 || true
+            [ -n "$old_id" ] && docker rmi "$old_id" >/dev/null 2>&1 || true
+            log "Teleproxy 已更新至新镜像 (${new_id:7:12}), 旧镜像已清理"
+            return 0
+        fi
+    fi
+
+    log "Teleproxy 新容器启动失败, 回滚到旧容器"
+    docker rm -f "$TP_NAME" >/dev/null 2>&1 || true
+    docker rename "${TP_NAME}-old" "$TP_NAME" >/dev/null 2>&1 || true
+    docker start "$TP_NAME" >/dev/null 2>&1 || true
+    return 1
+}
+
+scan_vuln() {
+    local ID="" VERSION_CODENAME=""
+    [ -r /etc/os-release ] && . /etc/os-release
+    if [ "$ID" = debian ] && command -v apt-get >/dev/null 2>&1; then
+        if ! command -v debsecan >/dev/null 2>&1; then
+            apt-get update -qq >/dev/null 2>&1
+            apt-get install -y -qq --no-install-recommends debsecan >/dev/null 2>&1 || { log "debsecan 安装失败"; return 1; }
+            [ -f /etc/default/debsecan ] && sed -i 's/^REPORT=.*/REPORT=false/' /etc/default/debsecan
+        fi
+        local suite=${VERSION_CODENAME:-} total pk high rc=0
+        [ -z "$suite" ] && command -v lsb_release >/dev/null 2>&1 && suite=$(lsb_release -sc 2>/dev/null)
+        debsecan --suite "$suite" --only-fixed >"$VULN_LOG" 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 137 ]; then
+                log "debsecan 被系统 OOM 终止 (退出码 137, 内存不足; 建议为小内存 VPS 添加 Swap 后重试)"
+            else
+                log "debsecan 运行失败 (退出码 $rc), 请查看 $VULN_LOG"
+            fi
+            return 1
+        fi
+        total=$(grep -c '^CVE-' "$VULN_LOG" || true)
+        pk=$(grep '^CVE-' "$VULN_LOG" | awk '{print $2}' | sort -u | wc -l)
+        high=$(grep -c 'high urgency' "$VULN_LOG" || true)
+        log "debsecan: 已有修复版本的漏洞 ${total} 条, 涉及 ${pk} 个软件包, 其中 high urgency ${high} 条 (详情: $VULN_LOG)"
+        if [ "$total" -gt 0 ]; then
+            echo "涉及的软件包 (条数 包名), 升级后应消失:"
+            grep '^CVE-' "$VULN_LOG" | awk '{print $2}' | sort | uniq -c | sort -rn | head -n 20
+        elif grep -qiE 'error|traceback' "$VULN_LOG"; then
+            log "debsecan 运行出错, 请查看 $VULN_LOG"
+        fi
+    elif command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1
+        apt list --upgradable 2>/dev/null | grep -i security >"$VULN_LOG" || true
+        log "系统安全更新扫描 ($ID): 待装安全更新 $(wc -l <"$VULN_LOG") 项 (详情: $VULN_LOG)"
+        [ -s "$VULN_LOG" ] && head -n 20 "$VULN_LOG" || echo "(没有待安装的安全更新)"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf -q updateinfo list security --available >"$VULN_LOG" 2>&1 || true
+        log "dnf 安全公告扫描: 待装安全公告 $(grep -cE '^[A-Z0-9-]+' "$VULN_LOG" || true) 项 (详情: $VULN_LOG)"
+        [ -s "$VULN_LOG" ] && head -n 25 "$VULN_LOG" || echo "(没有待安装的安全公告)"
+    elif command -v yum >/dev/null 2>&1; then
+        yum -q updateinfo list security >"$VULN_LOG" 2>&1 || true
+        log "yum 安全公告扫描完成 (详情: $VULN_LOG)"
+        [ -s "$VULN_LOG" ] && head -n 25 "$VULN_LOG" || echo "(没有待安装的安全公告)"
+    elif command -v apk >/dev/null 2>&1; then
+        apk update -q >/dev/null 2>&1 || true
+        apk version -l '<' >"$VULN_LOG" 2>&1 || true
+        log "apk 可升级软件包: $(grep -c '<' "$VULN_LOG" || true) 项 (详情: $VULN_LOG)"
+        [ -s "$VULN_LOG" ] && head -n 25 "$VULN_LOG" || echo "(全部已是最新)"
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper --non-interactive list-patches --category security >"$VULN_LOG" 2>&1 || true
+        log "zypper 安全补丁扫描完成 (详情: $VULN_LOG)"
+        head -n 25 "$VULN_LOG"
+    elif command -v pacman >/dev/null 2>&1; then
+        if command -v arch-audit >/dev/null 2>&1; then
+            arch-audit >"$VULN_LOG" 2>&1 || true
+            log "arch-audit 漏洞扫描完成 (详情: $VULN_LOG)"
+        else
+            pacman -Sy --noconfirm >/dev/null 2>&1 || true
+            pacman -Qu >"$VULN_LOG" 2>&1 || true
+            log "pacman 待升级软件包: $(wc -l <"$VULN_LOG") 项 (如需 CVE 扫描可安装 arch-audit, 详情: $VULN_LOG)"
+        fi
+        [ -s "$VULN_LOG" ] && head -n 25 "$VULN_LOG" || echo "(没有待升级软件包)"
+    fi
+    return 0
+}
+
+case "${1:-all}" in
+    core-install) update_core install ;;
+    core)         update_core update ;;
+    agh)          update_agh ;;
+    teleproxy)    update_teleproxy ;;
+    scan)         scan_vuln ;;
+    all)
+        update_core update
+        update_agh
+        update_teleproxy
+        scan_vuln
+        ;;
+    *) echo "usage: $0 {core-install|core|agh|teleproxy|scan|all}"; exit 2 ;;
+esac
+trim_log
+exit 0
+HELPER_EOF
+
+    # ---- 2. DNS 看门狗 (跨发行版通用) ----------------------------------------
+    cat >"$LIB_DIR/dns-watchdog.sh" <<'HELPER_EOF'
+#!/usr/bin/env bash
+# sb-dns-watchdog: AdGuardHome 无响应时, 把 sing-box 的 DNS 切回系统 DNS; 恢复后自动切回。
+WORK_DIR=/etc/sing-box
+CONF_DIR=$WORK_DIR/conf
+TPL_DIR=$WORK_DIR/dns-tpl
+ACTIVE=$WORK_DIR/dns.active
+FAILF=/run/sb-dns.fail
+DNS_LOG=/var/log/sb-dns.log
+AGH_DIR=/opt/AdGuardHome
+AGH_DNS_PORT=5353
+[ -f "$WORK_DIR/state.env" ] && . "$WORK_DIR/state.env"
+[ -f "$AGH_DIR/.agh.env" ] && . "$AGH_DIR/.agh.env"
+
+if command -v flock >/dev/null 2>&1; then
+    exec 9>/run/sb-maint.lock
+    flock -n 9 || exit 0
+elif [ -d /run/sb-maint.lock.d ]; then
+    exit 0
+fi
+
+log() {
+    local line="[$(date '+%F %T')] $*"
+    echo "$line" >>"$DNS_LOG" 2>/dev/null || true
+    command -v logger >/dev/null 2>&1 && logger -t sb-dns -- "$*" 2>/dev/null || true
+    if [ -f "$DNS_LOG" ] && [ "$(wc -l <"$DNS_LOG" 2>/dev/null || echo 0)" -gt 500 ]; then
+        tail -n 300 "$DNS_LOG" >"$DNS_LOG.tmp" && mv -f "$DNS_LOG.tmp" "$DNS_LOG"
+    fi
+}
+
+svc_restart() {
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl restart "$1"
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service "$1" restart
+    fi
+}
+
+probe() {
+    local d
+    for d in www.cloudflare.com github.com; do
+        if command -v dig >/dev/null 2>&1; then
+            dig +time=3 +tries=1 +noall +comments @127.0.0.1 -p "$AGH_DNS_PORT" "$d" A 2>/dev/null \
+                | grep -q 'status: NOERROR' && return 0
+        elif command -v nslookup >/dev/null 2>&1; then
+            nslookup -port="$AGH_DNS_PORT" "$d" 127.0.0.1 2>/dev/null \
+                | awk '/^Address/{a=$2} END{if(a ~ /^[0-9]+\./ && a != "127.0.0.1") exit 0; exit 1}' && return 0
+        fi
+    done
+    return 1
+}
+
+switch_to() { # agh | system
+    [ -f "$TPL_DIR/$1.json" ] || return 1
+    cp -f "$CONF_DIR/dns.json" /run/sb-dns.prev 2>/dev/null || true
+    cp -f "$TPL_DIR/$1.json" "$CONF_DIR/dns.json"
+    if "$WORK_DIR/sing-box" check -C "$CONF_DIR" >/dev/null 2>&1; then
+        svc_restart sing-box
+        echo "$1" >"$ACTIVE"
+        log "sing-box DNS 已切换为: $1"
+    else
+        [ -f /run/sb-dns.prev ] && cp -f /run/sb-dns.prev "$CONF_DIR/dns.json"
+        log "切换到 $1 后配置校验失败, 已还原"
+    fi
+}
+
+active=$(cat "$ACTIVE" 2>/dev/null || echo system)
+fail=$(cat "$FAILF" 2>/dev/null || echo 0)
+
+if probe; then
+    echo 0 >"$FAILF"
+    [ "$active" = system ] && switch_to agh
+else
+    fail=$((fail + 1))
+    echo "$fail" >"$FAILF"
+    if [ "$active" = agh ] && [ "$fail" -ge 3 ]; then
+        log "AdGuardHome 连续 ${fail} 次无响应, 尝试重启"
+        "$AGH_DIR/AdGuardHome" -s restart >/dev/null 2>&1 || svc_restart AdGuardHome
+        sleep 8
+        if probe; then
+            echo 0 >"$FAILF"; log "AdGuardHome 重启后恢复"
+        else
+            switch_to system
+        fi
+    fi
+fi
+exit 0
+HELPER_EOF
+
+    chmod 755 "$LIB_DIR/autoupdate.sh" "$LIB_DIR/dns-watchdog.sh"
+
+    # ---- 3. systemd 定时器单元 (仅 systemd 系统写入; OpenRC 使用 cron) --------
+    if [ "$INIT_SYS" = systemd ]; then
+        local sched_time=${UPDATE_TIME:-04:00}
+        cat >/etc/systemd/system/sb-autoupdate.service <<EOF
+[Unit]
+Description=sing-box / AdGuardHome / Teleproxy auto update and vulnerability scan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=$LIB_DIR/autoupdate.sh all
+EOF
+        cat >/etc/systemd/system/sb-autoupdate.timer <<EOF
+[Unit]
+Description=Weekly sing-box / AdGuardHome / Teleproxy update and vulnerability scan
+
+[Timer]
+OnCalendar=Sun *-*-* ${sched_time}:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+        cat >/etc/systemd/system/sb-dns-watchdog.service <<EOF
+[Unit]
+Description=sing-box DNS watchdog (AdGuardHome fallback)
+
+[Service]
+Type=oneshot
+ExecStart=$LIB_DIR/dns-watchdog.sh
+EOF
+        cat >/etc/systemd/system/sb-dns-watchdog.timer <<'EOF'
+[Unit]
+Description=Run sing-box DNS watchdog every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
+        systemctl daemon-reload
+    fi
+}
+
+# ============================================================================
+# sing-box 安装 / 配置 / 彻底卸载
+# ============================================================================
+write_dns_tpl() {
+    load_state
+    mkdir -p "$TPL_DIR"
+    cat >"$TPL_DIR/system.json" <<EOF
+{
+  "dns": {
+    "servers": [
+      { "tag": "resolver", "type": "local" }
+    ],
+    "final": "resolver",
+    "strategy": "$DNS_STRATEGY"
+  }
+}
+EOF
+    cat >"$TPL_DIR/agh.json" <<EOF
+{
+  "dns": {
+    "servers": [
+      {
+        "tag": "resolver",
+        "type": "udp",
+        "server": "127.0.0.1",
+        "server_port": $AGH_DNS_PORT
+      }
+    ],
+    "final": "resolver",
+    "strategy": "$DNS_STRATEGY"
+  }
+}
+EOF
+}
+
+apply_dns() { # agh | system
+    write_dns_tpl
+    cp -f "$CONF_DIR/dns.json" /run/sb-dns.prev 2>/dev/null || true
+    cp -f "$TPL_DIR/$1.json" "$CONF_DIR/dns.json"
+    if "$SB_BIN" check -C "$CONF_DIR"; then
+        svc_restart sing-box
+        echo "$1" >"$WORK_DIR/dns.active"
+        green "sing-box DNS 已切换为: $1"
+    else
+        red "配置校验失败, 已还原"
+        [ -f /run/sb-dns.prev ] && cp -f /run/sb-dns.prev "$CONF_DIR/dns.json"
+        return 1
+    fi
+}
+
+gen_config() {
+    mkdir -p "$SB_LOG_DIR"
+    cat >"$CONF_DIR/log.json" <<EOF
+{
+  "log": {
+    "disabled": false,
+    "level": "warn",
+    "output": "$SB_LOG",
+    "timestamp": true
+  }
+}
+EOF
+
+    cat >"$CONF_DIR/inbounds.json" <<EOF
+{
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality",
+      "listen": "::",
+      "listen_port": $vless_port,
+      "users": [
+        { "uuid": "$uuid", "flow": "xtls-rprx-vision" }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "$REALITY_SNI",
+        "reality": {
+          "enabled": true,
+          "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
+          "private_key": "$private_key",
+          "short_id": [""]
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hysteria2",
+      "listen": "::",
+      "listen_port": $hy2_port,
+      "users": [
+        { "password": "$uuid" }
+      ],
+      "ignore_client_bandwidth": false,
+      "masquerade": "https://bing.com",
+      "tls": {
+        "enabled": true,
+        "alpn": ["h3"],
+        "min_version": "1.3",
+        "max_version": "1.3",
+        "certificate_path": "$WORK_DIR/cert.pem",
+        "key_path": "$WORK_DIR/private.key"
+      }
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic",
+      "listen": "::",
+      "listen_port": $tuic_port,
+      "users": [
+        { "uuid": "$uuid", "password": "$uuid" }
+      ],
+      "congestion_control": "bbr",
+      "tls": {
+        "enabled": true,
+        "alpn": ["h3"],
+        "certificate_path": "$WORK_DIR/cert.pem",
+        "key_path": "$WORK_DIR/private.key"
+      }
+    }
+  ]
+}
+EOF
+
+    cat >"$CONF_DIR/outbounds.json" <<EOF
+{
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ]
+}
+EOF
+
+    cat >"$CONF_DIR/route.json" <<EOF
+{
+  "route": {
+    "default_domain_resolver": "resolver",
+    "final": "direct"
+  }
+}
+EOF
+
+    write_dns_tpl
+    cp -f "$TPL_DIR/system.json" "$CONF_DIR/dns.json"
+    echo system >"$WORK_DIR/dns.active"
+}
+
+write_service() {
+    if [ "$INIT_SYS" = systemd ]; then
+        cat >/etc/systemd/system/sing-box.service <<EOF
+[Unit]
+Description=sing-box service
+Documentation=https://sing-box.sagernet.org
+After=network.target nss-lookup.target
+
+[Service]
+User=root
+WorkingDirectory=$WORK_DIR
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+ExecStartPre=$SB_BIN check -C $CONF_DIR
+ExecStart=$SB_BIN run -C $CONF_DIR
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+    else
+        cat >/etc/init.d/sing-box <<EOF
+#!/sbin/openrc-run
+description="sing-box service"
+command="$SB_BIN"
+command_args="run -C $CONF_DIR"
+command_background=true
+pidfile="/run/sing-box.pid"
+
+depend() {
+    need net
+    after AdGuardHome
+}
+
+start_pre() {
+    $SB_BIN check -C $CONF_DIR
+}
+EOF
+        chmod 755 /etc/init.d/sing-box
+    fi
+
+    if [ -d /etc/logrotate.d ]; then
+        cat >/etc/logrotate.d/sing-box <<EOF
+$SB_LOG_DIR/*.log {
+    weekly
+    size 5M
+    rotate 2
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF
+    fi
+}
+
+install_singbox() {
+    if [ -x "$SB_BIN" ] && [ -f "$CONF_DIR/inbounds.json" ]; then
+        yellow "检测到已安装 sing-box。如需重装请先卸载。"
+        return
+    fi
+    purple "安装依赖 ..."
+    pkg_install curl ca-certificates openssl jq tar iproute || { red "依赖安装失败"; return 1; }
+    ensure_helpers
+    mkdir -p "$CONF_DIR" "$SB_LOG_DIR"
+
+    purple "下载 sing-box 官方内核 ..."
+    bash "$LIB_DIR/autoupdate.sh" core-install || { red "sing-box 内核下载失败"; return 1; }
+
+    local ip uuid keys private_key public_key fp name
+    local vless_port hy2_port tuic_port
+    ip=$(get_ip)
+    if [ -z "$ip" ]; then yellow "无法获取公网 IP, 链接中使用占位符 <服务器IP>"; ip='<服务器IP>'; fi
+    if [[ $ip == \[* ]]; then set_state DNS_STRATEGY prefer_ipv6; else set_state DNS_STRATEGY prefer_ipv4; fi
+
+    pick_port vless_port tcp
+    pick_port hy2_port udp
+    pick_port tuic_port udp
+
+    uuid=$("$SB_BIN" generate uuid)
+    keys=$("$SB_BIN" generate reality-keypair)
+    private_key=$(awk '/PrivateKey:/ {print $2}' <<<"$keys")
+    public_key=$(awk '/PublicKey:/ {print $2}' <<<"$keys")
+    [ -n "$private_key" ] && [ -n "$public_key" ] || { red "生成 Reality 密钥失败"; return 1; }
+
+    openssl ecparam -genkey -name prime256v1 -out "$WORK_DIR/private.key" 2>/dev/null
+    openssl req -new -x509 -days 3650 -key "$WORK_DIR/private.key" -out "$WORK_DIR/cert.pem" -subj "/CN=www.bing.com" 2>/dev/null
+    chmod 600 "$WORK_DIR/private.key"
+    fp=$(openssl x509 -noout -fingerprint -sha256 -in "$WORK_DIR/cert.pem" | cut -d= -f2 | sed 's/:/%3A/g')
+
+    load_state
+    gen_config
+    write_service
+    open_ports "$vless_port/tcp" "$hy2_port/udp" "$tuic_port/udp"
+
+    svc_enable_now sing-box
+    sleep 2
+    if ! svc_is_active sing-box; then
+        red "sing-box 启动失败, 日志如下:"
+        [ "$INIT_SYS" = systemd ] && journalctl -u sing-box -n 20 --no-pager 2>/dev/null || true
+        [ -s "$SB_LOG" ] && tail -n 20 "$SB_LOG"
+        return 1
+    fi
+
+    name=$(get_hostname)
+    umask 077
+    cat >"$URL_FILE" <<EOF
+vless://${uuid}@${ip}:${vless_port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=firefox&pbk=${public_key}&type=tcp&headerType=none#${name}-reality
+
+hysteria2://${uuid}@${ip}:${hy2_port}/?sni=www.bing.com&insecure=1&pinSHA256=${fp}&alpn=h3&obfs=none#${name}-hy2
+
+tuic://${uuid}:${uuid}@${ip}:${tuic_port}?sni=www.bing.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#${name}-tuic
+EOF
+    umask 022
+    green "sing-box 安装完成, 节点链接 (已保存到 $URL_FILE):"
+    echo
+    cat "$URL_FILE"
+    echo
+
+    if [ "$(get_swap_mb)" -eq 0 ] && [ "$(get_mem_mb)" -le 1024 ]; then
+        local rec_sw; rec_sw=$(calc_swap_mb "$(get_mem_mb)")
+        if ask_yn "检测到本机内存较小 ($(get_mem_mb)Mi) 且无 Swap, 是否自动创建 ${rec_sw}Mi Swap (上限 2G, 防 OOM)? [Y/n]" y; then
+            setup_swap auto
+        fi
+    fi
+    if ask_yn "是否开启系统安全补丁自动安装? [Y/n]" y; then enable_os_autoupdate; fi
+    if ask_yn "是否开启每周日自动更新已装代理软件 (sing-box / AdGuardHome / Teleproxy)? [Y/n]" y; then enable_sw_autoupdate; fi
+    if ask_yn "是否安装 AdGuardHome 去广告 (adblockdns + anti-AD)? [Y/n]" y; then setup_agh; fi
+}
+
+show_nodes() {
+    if [ -f "$URL_FILE" ]; then cat "$URL_FILE"; else yellow "未找到节点信息, 请先安装"; fi
+}
+
+uninstall_singbox() {
+    ask_yn "确认彻底卸载 sing-box (删除程序、配置、证书、logrotate 及全部日志)? [y/N]" n || return
+    if [ -d "$AGH_DIR" ] && ask_yn "同时卸载 AdGuardHome (会删除其全部配置与日志)? [y/N]" n; then
+        uninstall_agh
+    fi
+    svc_disable_now sing-box
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl disable --now sb-dns-watchdog.timer >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/sing-box.service \
+              /etc/systemd/system/sb-dns-watchdog.service \
+              /etc/systemd/system/sb-dns-watchdog.timer
+        rm -rf /etc/systemd/system/sing-box.service.d
+    else
+        rm -f /etc/init.d/sing-box
+        cron_del dns-watchdog
+    fi
+
+    rm -f /etc/logrotate.d/sing-box \
+          /run/sb-dns.fail /run/sb-dns.prev "$DNS_LOG" "$DNS_LOG.tmp"
+    rm -rf "$WORK_DIR" "$SB_LOG_DIR" /var/lib/sing-box /tmp/sing-box*
+
+    # 若不再保留 AdGuardHome 与 Teleproxy, 则一并清理自动更新辅助脚本与日志
+    if [ ! -d "$AGH_DIR" ] && [ ! -f "$TP_ENV" ]; then
+        if [ "$INIT_SYS" = systemd ]; then
+            systemctl disable --now sb-autoupdate.timer >/dev/null 2>&1 || true
+            rm -f /etc/systemd/system/sb-autoupdate.service /etc/systemd/system/sb-autoupdate.timer
+        else
+            cron_del autoupdate
+        fi
+        rm -f "$UPD_LOG" "$UPD_LOG.tmp" "$VULN_LOG" /run/sb-maint.lock
+        rm -rf "$LIB_DIR" /run/sb-maint.lock.d
+    else
+        yellow "检测到 AdGuardHome 或 Teleproxy 仍在系统中, 保留每周自动更新任务。"
+    fi
+
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl daemon-reload
+        systemctl reset-failed sing-box sb-dns-watchdog sb-autoupdate 2>/dev/null || true
+        if ask_yn "是否同时清空 systemd 历史日志 (journalctl --vacuum-time=1s, 会清除本机所有服务历史日志)? [y/N]" n; then
+            journalctl --rotate >/dev/null 2>&1
+            journalctl --vacuum-time=1s >/dev/null 2>&1
+            green "已清理 systemd 历史日志"
+        fi
+    fi
+    green "已彻底卸载 sing-box 及其全部文件与日志 (系统级自动安全更新设置保留)"
+}
+
+# ============================================================================
+# 系统安全补丁 (跨发行版) 与漏洞扫描
+# ============================================================================
+enable_os_autoupdate() {
+    case $PKG_MGR in
+        apt)
+            purple "配置 Debian/Ubuntu 系统安全补丁每日自动安装 (unattended-upgrades + needrestart) ..."
+            pkg_install_raw unattended-upgrades needrestart || { red "安装失败"; return 1; }
+            echo 'unattended-upgrades unattended-upgrades/enable_auto_updates boolean true' | debconf-set-selections 2>/dev/null || true
+            cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+            cat >/etc/apt/apt.conf.d/52sb-unattended-upgrades <<'EOF'
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+EOF
+            mkdir -p /etc/needrestart/conf.d
+            echo "\$nrconf{restart} = 'a';" >/etc/needrestart/conf.d/50-sb-auto.conf
+            svc_enable_now apt-daily.timer
+            svc_enable_now apt-daily-upgrade.timer
+            green "系统安全补丁每日自动安装已开启, 当前生效配置:"
+            apt-config dump | grep -E 'APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::Remove-Unused' | sed 's/^/  /'
+            ;;
+        dnf)
+            purple "配置 RHEL/Rocky/Alma/Fedora 安全补丁自动安装 (dnf-automatic) ..."
+            pkg_install_raw dnf-automatic || { red "dnf-automatic 安装失败"; return 1; }
+            if [ -f /etc/dnf/automatic.conf ]; then
+                sed -i 's/^upgrade_type.*/upgrade_type = security/' /etc/dnf/automatic.conf
+                sed -i 's/^apply_updates.*/apply_updates = yes/' /etc/dnf/automatic.conf
+            fi
+            svc_enable_now dnf-automatic.timer
+            green "dnf-automatic 安全补丁自动安装已开启"
+            ;;
+        yum)
+            purple "配置 CentOS/RHEL 安全补丁自动安装 (yum-cron) ..."
+            pkg_install_raw yum-cron || { red "yum-cron 安装失败"; return 1; }
+            if [ -f /etc/yum/yum-cron.conf ]; then
+                sed -i 's/^update_cmd.*/update_cmd = security/' /etc/yum/yum-cron.conf
+                sed -i 's/^apply_updates.*/apply_updates = yes/' /etc/yum/yum-cron.conf
+            fi
+            svc_enable_now yum-cron
+            green "yum-cron 安全补丁自动安装已开启"
+            ;;
+        apk)
+            purple "配置 Alpine 每日自动更新 (cron) ..."
+            cron_set os-upgrade "30 3 * * * apk update -q && apk upgrade >> $OS_UPD_LOG 2>&1"
+            green "已配置每日 03:30 自动执行 apk upgrade (日志: $OS_UPD_LOG)"
+            ;;
+        zypper)
+            purple "配置 openSUSE 每日安全补丁自动安装 ..."
+            if [ "$INIT_SYS" = systemd ]; then
+                cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
+[Unit]
+Description=Daily openSUSE security patches
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'zypper --non-interactive patch --category security >> $OS_UPD_LOG 2>&1'
+EOF
+                cat >/etc/systemd/system/sb-os-upgrade.timer <<'EOF'
+[Unit]
+Description=Run openSUSE security patches daily
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+                systemctl daemon-reload
+                systemctl enable --now sb-os-upgrade.timer >/dev/null 2>&1
+            else
+                cron_set os-upgrade "30 3 * * * zypper --non-interactive patch --category security >> $OS_UPD_LOG 2>&1"
+            fi
+            green "openSUSE 每日安全补丁自动安装已开启 (日志: $OS_UPD_LOG)"
+            ;;
+        pacman)
+            yellow "Arch Linux 为滚动发行版, 官方不建议无人值守自动全量升级 (pacman -Syu)。"
+            yellow "建议定期手动执行菜单第 5 项升级, 或确认要开启每周自动升级。"
+            ask_yn "仍要开启每周日 03:30 自动执行 pacman -Syu? [y/N]" n || return 0
+            cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
+[Unit]
+Description=Weekly Arch Linux upgrade
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'pacman -Syu --noconfirm >> $OS_UPD_LOG 2>&1'
+EOF
+            cat >/etc/systemd/system/sb-os-upgrade.timer <<'EOF'
+[Unit]
+Description=Run Arch Linux upgrade weekly
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+            systemctl daemon-reload
+            systemctl enable --now sb-os-upgrade.timer >/dev/null 2>&1
+            green "Arch Linux 每周自动升级已开启 (日志: $OS_UPD_LOG)"
+            ;;
+    esac
+    yellow "提示: 内核更新后需手动重启 (reboot) 才会生效。"
+}
+
+upgrade_now() {
+    purple "立即升级系统软件包并应用补丁 ($PKG_MGR) ..."
+    case $PKG_MGR in
+        apt)
+            apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade || { red "apt upgrade 失败"; return 1; }
+            apt-get clean
+            command -v needrestart >/dev/null 2>&1 || pkg_install_raw needrestart || true
+            if command -v needrestart >/dev/null 2>&1; then
+                needrestart -r a 2>/dev/null || true
+                needrestart -b 2>/dev/null | grep -qE 'NEEDRESTART-KSTA: [23]' && yellow "内核已更新, 需要重启服务器后才会生效: reboot"
+            fi
+            ;;
+        dnf)
+            dnf -y upgrade || { red "dnf upgrade 失败"; return 1; }
+            dnf clean all >/dev/null 2>&1 || true
+            if dnf needs-restarting -r >/dev/null 2>&1; then :; else
+                [ "$?" -eq 1 ] && yellow "有核心组件或内核已更新, 建议重启服务器: reboot"
+            fi
+            ;;
+        yum)
+            yum -y update || { red "yum update 失败"; return 1; }
+            yum clean all >/dev/null 2>&1 || true
+            ;;
+        apk)
+            apk update && apk upgrade || { red "apk upgrade 失败"; return 1; }
+            ;;
+        pacman)
+            pacman -Syu --noconfirm || { red "pacman -Syu 失败"; return 1; }
+            ;;
+        zypper)
+            zypper --non-interactive update || { red "zypper update 失败"; return 1; }
+            ;;
+    esac
+    green "系统软件包升级完成"
+}
+
+scan_vuln() {
+    ensure_helpers
+    bash "$LIB_DIR/autoupdate.sh" scan
+    echo
+    yellow "修复方法: 执行主菜单第 5 项『立即升级系统软件包并打补丁』, 随后重新扫描。"
+}
+
+# ============================================================================
+# 自动 Swap 交换空间 (根据物理内存自动计算, 上限 2048 MiB / 2G)
+# ============================================================================
+get_mem_mb() {
+    awk '/^MemTotal:/{printf "%d\n", int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 0
+}
+
+get_swap_mb() {
+    awk '/^SwapTotal:/{printf "%d\n", int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 0
+}
+
+# 根据物理内存计算推荐 Swap (MiB), 严格不超过 2048 MiB (2G):
+#   <= 512 MiB -> 1024 MiB (1G)
+#   <= 768 MiB -> 1536 MiB (1.5G)
+#   >  768 MiB -> 2048 MiB (2G 上限)
+calc_swap_mb() {
+    local m=${1:-512}
+    if [ "$m" -le 512 ]; then echo 1024
+    elif [ "$m" -le 768 ]; then echo 1536
+    else echo 2048; fi
+}
+
+remove_swap() {
+    if [ ! -f /swapfile ] && ! grep -q '^/swapfile ' /proc/swaps 2>/dev/null; then
+        yellow "未检测到 /swapfile, 无需关闭"
+        return 0
+    fi
+    swapoff /swapfile 2>/dev/null || true
+    rm -f /swapfile /etc/sysctl.d/99-sb-swap.conf
+    if [ -f /etc/fstab ]; then
+        local tmp; tmp=$(mktemp)
+        grep -v '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab >"$tmp" 2>/dev/null || true
+        mv -f "$tmp" /etc/fstab
+    fi
+    green "已关闭并删除 /swapfile (当前 Swap: $(get_swap_mb) MiB)"
+}
+
+setup_swap() { # setup_swap [auto]
+    local mode=${1:-interactive} mem_mb cur_swap rec_mb target_mb avail_mb old_file_mb max_disk_mb fstype inp c
+    mem_mb=$(get_mem_mb)
+    cur_swap=$(get_swap_mb)
+    rec_mb=$(calc_swap_mb "$mem_mb")
+
+    if [ "$mode" != auto ] && { [ -f /swapfile ] || [ "$cur_swap" -gt 0 ]; }; then
+        echo "当前物理内存: ${mem_mb} MiB  |  当前 Swap: ${cur_swap} MiB"
+        [ -f /proc/swaps ] && cat /proc/swaps | sed 's/^/  /'
+        echo
+        echo "1. 按内存重新自动生成/调整 /swapfile (推荐 ${rec_mb} MiB, 上限 2048 MiB)"
+        echo "2. 关闭并删除 /swapfile"
+        echo "0. 返回"
+        read -rp "请选择: " c
+        case $c in
+            1) ;;
+            2) remove_swap; return ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    avail_mb=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}')
+    avail_mb=${avail_mb:-0}
+    old_file_mb=0
+    if [ -f /swapfile ]; then
+        old_file_mb=$(du -m /swapfile 2>/dev/null | awk '{print $1}')
+        old_file_mb=${old_file_mb:-0}
+    fi
+    max_disk_mb=$((avail_mb + old_file_mb - 1024))
+    if [ "$max_disk_mb" -lt 256 ]; then
+        red "根分区可用空间不足 (剩余 ${avail_mb} MiB, 至少需保留 1024 MiB 空间), 无法创建 Swap"
+        return 1
+    fi
+    if [ "$rec_mb" -gt "$max_disk_mb" ]; then
+        rec_mb=$(( (max_disk_mb / 128) * 128 ))
+        [ "$rec_mb" -lt 256 ] && rec_mb=256
+    fi
+
+    target_mb=$rec_mb
+    if [ "$mode" != auto ]; then
+        echo "检测到物理内存: ${mem_mb} MiB, 根分区可用: ${avail_mb} MiB"
+        echo "按内存自动推荐 Swap 大小: ${rec_mb} MiB (不超过 2048 MiB / 2G)"
+        read -rp "请输入 Swap 大小 (单位 MiB, 范围 256-2048, 回车使用推荐值 ${rec_mb}): " inp
+        if [ -n "$inp" ]; then
+            if ! [[ $inp =~ ^[0-9]+$ ]] || [ "$inp" -lt 256 ] || [ "$inp" -gt 2048 ]; then
+                red "无效大小: 请输入 256 到 2048 之间的整数 (不超过 2G)"; return 1
+            fi
+            if [ "$inp" -gt "$max_disk_mb" ]; then
+                red "超过安全磁盘上限 (${max_disk_mb} MiB, 需为根分区保留至少 1G 空间)"; return 1
+            fi
+            target_mb=$inp
+        fi
+    fi
+
+    purple "正在创建 ${target_mb} MiB 交换文件 /swapfile ..."
+    swapoff /swapfile 2>/dev/null || true
+    rm -f /swapfile
+
+    fstype=$(df -PT / 2>/dev/null | awk 'NR==2{print $2}')
+    if [ "$fstype" = btrfs ]; then
+        : >/swapfile
+        command -v chattr >/dev/null 2>&1 && chattr +C /swapfile 2>/dev/null || true
+    fi
+
+    if ! dd if=/dev/zero of=/swapfile bs=1M count="$target_mb" >/dev/null 2>&1; then
+        rm -f /swapfile; red "写入 /swapfile 失败"; return 1
+    fi
+    chmod 600 /swapfile
+    if ! mkswap /swapfile >/dev/null 2>&1 || ! swapon /swapfile 2>/dev/null; then
+        rm -f /swapfile
+        red "启用 Swap 失败 (OpenVZ / 非特权 LXC 容器通常不允许自行挂载 Swap)"
+        return 1
+    fi
+
+    if [ -f /etc/fstab ]; then
+        local tmp; tmp=$(mktemp)
+        grep -v '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab >"$tmp" 2>/dev/null || true
+        echo '/swapfile none swap sw 0 0' >>"$tmp"
+        mv -f "$tmp" /etc/fstab
+    fi
+    if [ -d /etc/sysctl.d ]; then
+        echo 'vm.swappiness = 20' >/etc/sysctl.d/99-sb-swap.conf
+    fi
+    command -v sysctl >/dev/null 2>&1 && sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+
+    green "Swap 创建并启用成功 (当前总 Swap: $(get_swap_mb) MiB, swappiness=20, 已写入 /etc/fstab 开机自启)"
+    [ -f /proc/swaps ] && cat /proc/swaps | sed 's/^/  /'
+}
+
+# ============================================================================
+# 代理软件更新 (sing-box / AdGuardHome / Teleproxy)
+# ============================================================================
+sw_autoupdate_enabled() {
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl is-enabled --quiet sb-autoupdate.timer 2>/dev/null
+    else
+        cron_has autoupdate
+    fi
+}
+
+enable_sw_autoupdate() {
+    load_state
+    pkg_install curl jq ca-certificates || return 1
+    local cur_t=${UPDATE_TIME:-04:00} inp parsed hh mm
+    while true; do
+        read -rp "请输入每周日自动更新的时间 (输入 0-23 代表整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
+        if parsed=$(parse_time "$inp" "$cur_t"); then
+            break
+        fi
+        red "时间格式无效, 请输入 0-23 (例如 3) 或 HH:MM (例如 03:30)"
+    done
+
+    mkdir -p "$LIB_DIR"
+    kv_set "$SCHED_ENV" UPDATE_TIME "$parsed"
+    UPDATE_TIME=$parsed
+    ensure_helpers
+
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl enable --now sb-autoupdate.timer >/dev/null 2>&1
+        systemctl restart sb-autoupdate.timer >/dev/null 2>&1
+        green "已开启每周日 ${parsed} (±5分钟) 自动更新: sing-box / AdGuardHome / Teleproxy, 并扫描一次系统漏洞"
+        systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
+    else
+        hh=$((10#${parsed%:*}))
+        mm=$((10#${parsed#*:}))
+        cron_set autoupdate "${mm} ${hh} * * 0 /usr/bin/env bash $LIB_DIR/autoupdate.sh all >/dev/null 2>&1"
+        green "已通过 cron 开启每周日 ${parsed} 自动更新: sing-box / AdGuardHome / Teleproxy, 并扫描一次系统漏洞"
+    fi
+    echo "  说明: 仅更新本机已安装的软件; sing-box 和 Teleproxy 升级失败会自动回滚。"
+    echo "  日志: $UPD_LOG (主菜单选 18 查看)"
+}
+
+disable_sw_autoupdate() {
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl disable --now sb-autoupdate.timer >/dev/null 2>&1 || true
+    else
+        cron_del autoupdate
+    fi
+    yellow "已关闭每周日自动更新定时任务 (不影响第 4 项的系统安全补丁自动安装)"
+}
+
+update_singbox_now() {
+    [ -x "$SB_BIN" ] || { red "sing-box 未安装"; return 1; }
+    ensure_helpers
+    pkg_install curl jq ca-certificates tar || return 1
+    bash "$LIB_DIR/autoupdate.sh" core
+}
+
+update_agh_now() {
+    [ -x "$AGH_DIR/AdGuardHome" ] || { red "AdGuardHome 未安装"; return 1; }
+    ensure_helpers
+    pkg_install curl jq ca-certificates || return 1
+    bash "$LIB_DIR/autoupdate.sh" agh
+}
+
+update_teleproxy_now() {
+    [ -f "$TP_ENV" ] || { red "Teleproxy (Docker) 未安装"; return 1; }
+    ensure_helpers
+    bash "$LIB_DIR/autoupdate.sh" teleproxy
+}
+
+# ============================================================================
+# AdGuardHome 去广告
+# ============================================================================
+agh_curlrc_path() {
+    if [ -f "$AGH_CURLRC" ]; then echo "$AGH_CURLRC"
+    elif [ -f "$WORK_DIR/agh.curlrc" ]; then echo "$WORK_DIR/agh.curlrc"
+    else echo "$AGH_CURLRC"; fi
+}
+
+agh_call() { # agh_call METHOD PATH [JSON]  -> AGH_CODE / AGH_BODY
+    local m=$1 p=$2 d=${3:-} rc
+    rc=$(agh_curlrc_path)
+    if [ -n "$d" ]; then
+        AGH_CODE=$(curl -sS -K "$rc" -m 120 -o "$AGH_TMP" -w '%{http_code}' -X "$m" \
+            -H 'Content-Type: application/json' --data-binary @- \
+            "http://127.0.0.1:${AGH_WEB_PORT}/control${p}" <<<"$d" 2>/dev/null) || AGH_CODE=000
+    else
+        AGH_CODE=$(curl -sS -K "$rc" -m 120 -o "$AGH_TMP" -w '%{http_code}' -X "$m" \
+            "http://127.0.0.1:${AGH_WEB_PORT}/control${p}" 2>/dev/null) || AGH_CODE=000
+    fi
+    AGH_BODY=$(cat "$AGH_TMP" 2>/dev/null)
+}
+
+agh_sanity() {
+    local d ans bad=0 list=(www.cloudflare.com github.com api.github.com raw.githubusercontent.com www.iij.ad.jp www.bing.com anti-ad.net)
+    case $OS_ID in
+        ubuntu) list+=(archive.ubuntu.com security.ubuntu.com) ;;
+        debian) list+=(deb.debian.org security.debian.org) ;;
+        alpine) list+=(dl-cdn.alpinelinux.org) ;;
+    esac
+    for d in "${list[@]}"; do
+        ans=$(dns_query_a "$d" "$AGH_DNS_PORT")
+        if [ -z "$ans" ] || [ "$ans" = 0.0.0.0 ]; then
+            red "  ✗ $d 解析异常 (结果: ${ans:-空})"; bad=1
+        fi
+    done
+    return $bad
+}
+
+agh_allowlist() {
+    local domains=(github.com githubusercontent.com ghcr.io docker.io debian.org ubuntu.com alpinelinux.org fedoraproject.org rockylinux.org almalinux.org archlinux.org opensuse.org adguard.com adtidy.org cloudflare.com iij.ad.jp bing.com anti-ad.net)
+    local add rules
+    agh_call GET /filtering/status
+    [ "$AGH_CODE" = 200 ] || return 1
+    add=$(printf '%s\n' "${domains[@]}" | jq -R '"@@||" + . + "^$important"' | jq -sc .)
+    rules=$(jq -c --argjson add "$add" '(.user_rules // []) as $u | $u + ($add - $u)' <<<"$AGH_BODY")
+    agh_call POST /filtering/set_rules "$(jq -nc --argjson r "$rules" '{rules:$r}')"
+    [ "$AGH_CODE" = 200 ]
+}
+
+agh_subscribe() {
+    load_state
+    local rc; rc=$(agh_curlrc_path)
+    [ -f "$rc" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome"; return 1; }
+    purple "订阅前自检 ..."
+    if ! agh_sanity; then
+        red "AdGuardHome 当前解析自检未通过, 为避免影响使用, 不订阅规则。"
+        return 1
+    fi
+    local item name url
+    for item in "${AGH_LISTS[@]}"; do
+        name=${item%%|*}; url=${item#*|}
+        agh_call GET /filtering/status
+        if jq -e --arg u "$url" '[.filters[]?.url] | index($u)' <<<"$AGH_BODY" >/dev/null 2>&1; then
+            yellow "已订阅, 跳过: $name"
+            continue
+        fi
+        purple "订阅 $name ..."
+        agh_call POST /filtering/add_url "$(jq -nc --arg n "$name" --arg u "$url" '{name:$n,url:$u,whitelist:false}')"
+        if [ "$AGH_CODE" != 200 ]; then red "  订阅失败 (HTTP $AGH_CODE): $AGH_BODY"; continue; fi
+        sleep 3
+        if agh_sanity; then
+            green "  ✓ $name 订阅成功"
+        else
+            agh_call POST /filtering/remove_url "$(jq -nc --arg u "$url" '{url:$u,whitelist:false}')"
+            red "  $name 订阅后关键域名解析异常, 已自动移除, 对现有使用无影响。"
+        fi
+    done
+    # 移除与 adblockdns 重复的自带默认规则 (filter_1.txt / filter_2.txt), 节省小机器内存
+    agh_call GET /filtering/status
+    if jq -e '[.filters[]?.url] | index("https://raw.githubusercontent.com/217heidai/adblockfilters/main/rules/adblockdns.txt")' <<<"$AGH_BODY" >/dev/null 2>&1; then
+        local dup
+        for dup in \
+            "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt" \
+            "https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt"; do
+            if jq -e --arg u "$dup" '[.filters[]?.url] | index($u)' <<<"$AGH_BODY" >/dev/null 2>&1; then
+                agh_call POST /filtering/remove_url "$(jq -nc --arg u "$dup" '{url:$u,whitelist:false}')"
+            fi
+        done
+    fi
+    agh_call POST /filtering/config '{"enabled":true,"interval":24}'
+    agh_call GET /filtering/status
+    green "规则每 24 小时自动更新。当前已启用的规则:"
+    jq -r '.filters[]? | select(.enabled) | "  \(.name): \(.rules_count) 条"' <<<"$AGH_BODY"
+}
+
+setup_agh() {
+    [ -x "$SB_BIN" ] || { red "请先安装 sing-box"; return 1; }
+    load_state
+    purple "安装依赖 (curl jq dnsutils) ..."
+    pkg_install curl jq ca-certificates openssl dnsutils || return 1
+    if ! command -v dig >/dev/null 2>&1 && ! command -v nslookup >/dev/null 2>&1; then
+        red "未找到 dig 或 nslookup, 无法自检 DNS"; return 1
+    fi
+    ensure_helpers
+
+    local u pw payload code i flags=""
+    if [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
+        yellow "检测到已有 AdGuardHome 配置, 跳过安装, 直接接入。"
+        local yp yd
+        yp=$(awk '/^http:/{f=1;next} f&&/address:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml" | sed 's/.*://')
+        yd=$(awk '/^dns:/{f=1;next} f&&/^  port:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml")
+        [ -n "$yp" ] && { AGH_WEB_PORT=$yp; set_agh_env AGH_WEB_PORT "$yp"; }
+        [ -n "$yd" ] && { AGH_DNS_PORT=$yd; set_agh_env AGH_DNS_PORT "$yd"; }
+        if [ ! -f "$(agh_curlrc_path)" ]; then
+            read -rp "AdGuardHome 管理员用户名: " u
+            read -rsp "AdGuardHome 管理员密码: " pw; echo
+            (umask 077; printf 'user = "%s:%s"\n' "$u" "$pw" >"$AGH_CURLRC")
+        fi
+        agh_call GET /status
+        [ "$AGH_CODE" = 200 ] || { red "无法登录 AdGuardHome API (HTTP $AGH_CODE), 请检查凭据"; rm -f "$AGH_CURLRC"; return 1; }
+    else
+        for i in udp tcp; do
+            if port_in_use "$AGH_DNS_PORT" "$i"; then red "$i/$AGH_DNS_PORT 已被占用 (可能是 avahi/mDNS), 请先处理"; return 1; fi
+        done
+        if port_in_use "$AGH_WEB_PORT" tcp; then red "tcp/$AGH_WEB_PORT 已被占用, 请先处理"; return 1; fi
+
+        read -rp "管理员用户名 [admin]: " u; u=${u:-admin}
+        [[ $u =~ ^[A-Za-z0-9_.-]{3,32}$ ]] || { red "用户名只能含字母数字 _ . -, 3-32 位"; return 1; }
+        read -rsp "管理员密码 (8位以上, 留空自动生成): " pw; echo
+        [ -z "$pw" ] && pw=$(rand_alnum 20)
+        [[ $pw =~ ^[A-Za-z0-9._@#%+=-]{8,64}$ ]] || { red "密码仅允许字母数字及 ._@#%+=- , 8-64 位"; return 1; }
+
+        [ -d "$AGH_DIR" ] && flags="-r"
+        local inst; inst=$(mktemp)
+        curl -fsSL "$AGH_INSTALL_URL" -o "$inst" || { red "下载 AdGuardHome 安装脚本失败"; rm -f "$inst"; return 1; }
+        purple "安装 AdGuardHome ..."
+        # shellcheck disable=SC2086
+        sh "$inst" -v $flags || { red "AdGuardHome 安装失败"; rm -f "$inst"; return 1; }
+        rm -f "$inst"
+
+        for i in $(seq 1 30); do
+            curl -fsS -m 3 "http://127.0.0.1:3000/control/install/get_addresses" >/dev/null 2>&1 && break
+            sleep 1
+        done
+        payload=$(jq -nc --arg u "$u" --arg p "$pw" --argjson wp "$AGH_WEB_PORT" --argjson dp "$AGH_DNS_PORT" \
+            '{web:{ip:"0.0.0.0",port:$wp},dns:{ip:"127.0.0.1",port:$dp},username:$u,password:$p}')
+        code=$(curl -sS -m 60 -o "$AGH_TMP" -w '%{http_code}' -H 'Content-Type: application/json' \
+            --data-binary @- "http://127.0.0.1:3000/control/install/configure" <<<"$payload") || code=000
+        if [ "$code" != 200 ]; then red "AdGuardHome 初始化失败 (HTTP $code): $(cat "$AGH_TMP")"; return 1; fi
+
+        (umask 077; printf 'user = "%s:%s"\n' "$u" "$pw" >"$AGH_CURLRC")
+        set_agh_env AGH_WEB_PORT "$AGH_WEB_PORT"
+        set_agh_env AGH_DNS_PORT "$AGH_DNS_PORT"
+        for i in $(seq 1 30); do
+            agh_call GET /status
+            [ "$AGH_CODE" = 200 ] && break
+            sleep 1
+        done
+        [ "$AGH_CODE" = 200 ] || { red "AdGuardHome 初始化后未能就绪, 请检查 AdGuardHome 服务状态"; return 1; }
+        green "AdGuardHome 已初始化。管理员: $u  密码: $pw  (凭据保存在 $AGH_CURLRC, 权限 600)"
+        yellow "网页管理: http://$(get_ip):$AGH_WEB_PORT  (HTTP 明文, 请使用强密码; 打不开请放行 tcp/$AGH_WEB_PORT)"
+    fi
+
+    if ! list_listening "127\.0\.0\.1:$AGH_DNS_PORT\b" | grep -q .; then
+        yellow "AdGuardHome DNS 未只监听 127.0.0.1, 修正中 ..."
+        sed -i 's/- 0.0.0.0/- 127.0.0.1/' "$AGH_DIR/AdGuardHome.yaml"
+        "$AGH_DIR/AdGuardHome" -s restart >/dev/null 2>&1
+        sleep 3
+    fi
+    for i in $(seq 1 20); do dns_probe_agh "$AGH_DNS_PORT" && break; sleep 1; done
+    dns_probe_agh "$AGH_DNS_PORT" || { red "AdGuardHome DNS 无响应 (127.0.0.1:$AGH_DNS_PORT)"; return 1; }
+    green "AdGuardHome DNS 正常监听:"
+    list_listening "[:.]$AGH_DNS_PORT\b" | sed 's/^/  /'
+
+    if agh_allowlist; then
+        green "已写入白名单 (github/ghcr/各发行版源/cloudflare 等关键域名), 避免规则误杀系统与软件更新"
+    else
+        yellow "写入白名单失败 (不影响使用)"
+    fi
+
+    if [ "$INIT_SYS" = systemd ]; then
+        mkdir -p /etc/systemd/system/sing-box.service.d
+        cat >/etc/systemd/system/sing-box.service.d/adguard.conf <<EOF
+[Unit]
+After=AdGuardHome.service
+Wants=AdGuardHome.service
+EOF
+        systemctl daemon-reload
+    fi
+    apply_dns agh || return 1
+
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl enable --now sb-dns-watchdog.timer >/dev/null 2>&1
+    else
+        cron_set dns-watchdog "* * * * * /usr/bin/env bash $LIB_DIR/dns-watchdog.sh >/dev/null 2>&1"
+    fi
+    green "已启用 DNS 看门狗: AdGuardHome 异常 3 分钟后自动切回系统 DNS, 恢复后自动切回"
+
+    echo "sing-box 监听情况:"
+    list_listening sing-box | sed 's/^/  /'
+
+    agh_subscribe
+    echo
+    echo "测试拦截 (被拦截的域名应返回空或 0.0.0.0): dig +short @127.0.0.1 -p $AGH_DNS_PORT doubleclick.net"
+    yellow "提示: 两份规则合计约 34 万条, AdGuardHome 内存占用会增加, 小内存机器请留意。"
+}
+
+uninstall_agh() {
+    load_state
+    if [ -x "$SB_BIN" ] && [ -f "$CONF_DIR/dns.json" ]; then apply_dns system; fi
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl disable --now sb-dns-watchdog.timer >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/sing-box.service.d/adguard.conf
+        systemctl daemon-reload
+    else
+        cron_del dns-watchdog
+    fi
+    local inst; inst=$(mktemp)
+    if curl -fsSL "$AGH_INSTALL_URL" -o "$inst"; then sh "$inst" -u -v; else red "下载卸载脚本失败"; fi
+    rm -f "$inst" "$AGH_CURLRC" "$AGH_ENV" "$WORK_DIR/agh.curlrc"
+    green "AdGuardHome 已卸载, sing-box DNS 已切回系统 DNS"
+}
+
+# ============================================================================
+# Teleproxy (Telegram MTProto Docker 容器部署, Direct-to-DC + Fake-TLS)
+# ============================================================================
+ensure_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        purple "未检测到 Docker, 安装中 ..."
+        case $PKG_MGR in
+            apt)
+                pkg_install_raw docker.io || curl -fsSL https://get.docker.com | sh
+                command -v docker >/dev/null 2>&1 || pkg_install_raw docker-cli || true
+                ;;
+            apk)    pkg_install_raw docker docker-cli 2>/dev/null || pkg_install_raw docker ;;
+            pacman) pkg_install_raw docker ;;
+            zypper) pkg_install_raw docker ;;
+            dnf|yum) pkg_install_raw docker 2>/dev/null || curl -fsSL https://get.docker.com | sh ;;
+        esac || { red "Docker 安装失败"; return 1; }
+    fi
+    svc_enable_now docker
+    sleep 2
+    docker info >/dev/null 2>&1 || { red "Docker 服务未就绪, 请检查 docker 服务状态"; return 1; }
+}
+
+install_teleproxy() {
+    if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
+        yellow "检测到已部署 Teleproxy (Docker)。如需重装请先卸载, 如需升级请选择『立即更新 Teleproxy』。"
+        return
+    fi
+
+    purple "安装依赖与检查 Docker ..."
+    pkg_install curl ca-certificates openssl iproute || { red "依赖安装失败"; return 1; }
+    ensure_docker || return 1
+    ensure_helpers
+
+    local tp_port=443 tp_stats=8888 ee_domain secret full domain_hex ip ip_bare ext_ipv4 link_out inp
+    local tp_image=$TP_IMAGE_DEFAULT
+
+    if port_in_use 443 tcp; then
+        yellow "注意: tcp/443 已被其他程序占用, 自动推荐一个空闲端口。"
+        pick_port tp_port tcp
+    fi
+    read -rp "Teleproxy 监听端口 [$tp_port]: " inp
+    tp_port=${inp:-$tp_port}
+    if ! [[ $tp_port =~ ^[0-9]+$ ]] || [ "$tp_port" -lt 1 ] || [ "$tp_port" -gt 65535 ]; then
+        red "端口无效: $tp_port"; return 1
+    fi
+    if port_in_use "$tp_port" tcp; then
+        red "tcp/$tp_port 已被占用, 请换一个端口"; return 1
+    fi
+
+    if port_in_use "$tp_stats" tcp; then pick_port tp_stats tcp; fi
+
+    read -rp "Fake-TLS 伪装域名 (回车默认 www.cloudflare.com, 输入 none 关闭): " ee_domain
+    ee_domain=${ee_domain:-www.cloudflare.com}
+    [ "$ee_domain" = none ] && ee_domain=""
+    if [ -n "$ee_domain" ] && ! [[ $ee_domain =~ ^[A-Za-z0-9.-]+$ ]]; then
+        red "域名格式不合法: $ee_domain"; return 1
+    fi
+
+    purple "拉取 Teleproxy 官方镜像 ($tp_image) ..."
+    if ! docker pull "$tp_image"; then
+        yellow "从 ghcr.io 拉取失败, 尝试 Docker Hub 备用镜像 rkline0x/teleproxy:latest ..."
+        tp_image=rkline0x/teleproxy:latest
+        docker pull "$tp_image" || { red "镜像拉取失败, 请检查网络"; return 1; }
+    fi
+
+    secret=$(rand_hex16)
+    ip=$(get_ip)
+    ip_bare=${ip#[}; ip_bare=${ip_bare%]}
+    ext_ipv4=""
+    if [[ $ip_bare =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ext_ipv4=$ip_bare; fi
+
+    mkdir -p "$TP_DATA_DIR"
+    docker rm -f "$TP_NAME" "${TP_NAME}-old" >/dev/null 2>&1 || true
+
+    local args=(
+        -d --name "$TP_NAME"
+        --restart unless-stopped
+        --log-opt max-size=5m --log-opt max-file=2
+        -p "${tp_port}:443"
+        -p "127.0.0.1:${tp_stats}:8888"
+        -v "${TP_DATA_DIR}:/opt/teleproxy/data"
+        -e "PORT=443"
+        -e "EXTERNAL_PORT=${tp_port}"
+        -e "STATS_PORT=8888"
+        -e "DIRECT_MODE=true"
+        -e "WORKERS=1"
+        -e "SECRET=${secret}"
+    )
+    [ -n "$ee_domain" ] && args+=(-e "EE_DOMAIN=${ee_domain}")
+    [ -n "$ext_ipv4" ]  && args+=(-e "EXTERNAL_IP=${ext_ipv4}")
+
+    purple "启动 Teleproxy 容器 ..."
+    docker run "${args[@]}" "$tp_image" >/dev/null || { red "容器启动失败"; return 1; }
+    sleep 3
+    if [ "$(docker inspect -f '{{.State.Running}}' "$TP_NAME" 2>/dev/null)" != "true" ]; then
+        red "Teleproxy 容器启动异常, 日志如下:"
+        docker logs --tail 30 "$TP_NAME" 2>&1
+        return 1
+    fi
+
+    umask 077
+    cat >"$TP_ENV" <<EOF
+TP_IMAGE=$tp_image
+TP_PORT=$tp_port
+TP_STATS_PORT=$tp_stats
+TP_SECRET=$secret
+TP_EE_DOMAIN=$ee_domain
+TP_EXT_IP=$ext_ipv4
+EOF
+    umask 022
+
+    open_ports "$tp_port/tcp"
+
+    [ -z "$ip_bare" ] && ip_bare='<服务器IP>'
+    if [ -n "$ee_domain" ]; then
+        domain_hex=$(str_to_hex "$ee_domain")
+        full="ee${secret}${domain_hex}"
+    else
+        full="$secret"
+    fi
+
+    link_out=$(docker exec "$TP_NAME" /opt/teleproxy/teleproxy link --server "$ip_bare" --port "$tp_port" --secret "$full" 2>/dev/null || true)
+    if [ -z "$link_out" ]; then
+        link_out=$(printf 'tg://proxy?server=%s&port=%s&secret=%s\nhttps://t.me/proxy?server=%s&port=%s&secret=%s\n' \
+            "$ip_bare" "$tp_port" "$full" "$ip_bare" "$tp_port" "$full")
+    fi
+
+    umask 077
+    {
+        echo "# Teleproxy (Docker: $tp_image) — 端口: $tp_port  伪装域名: ${ee_domain:-无}"
+        echo "$link_out"
+        echo ""
+        echo "# 本地统计与二维码 (仅限本机访问, 远程可用 SSH 隧道: ssh -L ${tp_stats}:127.0.0.1:${tp_stats} root@${ip_bare})"
+        echo "# 统计: http://127.0.0.1:${tp_stats}/stats   二维码: http://127.0.0.1:${tp_stats}/link"
+    } >"$TP_URL_FILE"
+    umask 022
+
+    green "Teleproxy (Docker) 部署完成, 连接链接 (已保存到 $TP_URL_FILE):"
+    echo
+    cat "$TP_URL_FILE"
+    echo
+
+    if ! sw_autoupdate_enabled; then
+        if ask_yn "是否开启每周日自动更新 (自动拉取最新镜像/内核, 涵盖 sing-box / AdGuardHome / Teleproxy)? [Y/n]" y; then
+            enable_sw_autoupdate
+        fi
+    else
+        green "每周自动更新定时器已启用, 后续将自动拉取 Teleproxy 最新镜像并安全重建容器。"
+    fi
+}
+
+show_teleproxy_link() {
+    if [ -f "$TP_URL_FILE" ]; then cat "$TP_URL_FILE"; else yellow "未找到 Teleproxy 链接, 请先部署"; fi
+}
+
+uninstall_teleproxy() {
+    ask_yn "确认彻底卸载 Teleproxy (删除容器、配置与链接文件)? [y/N]" n || return
+    local img=""
+    [ -f "$TP_ENV" ] && img=$(awk -F= '/^TP_IMAGE=/{print $2}' "$TP_ENV")
+    if command -v docker >/dev/null 2>&1; then
+        docker rm -f "$TP_NAME" "${TP_NAME}-old" >/dev/null 2>&1 || true
+        if [ -n "$img" ] && ask_yn "同时删除 Teleproxy 镜像 ($img) 以释放磁盘空间? [Y/n]" y; then
+            docker rmi "$img" >/dev/null 2>&1 || true
+        fi
+    fi
+    # 兼容清理旧版静态二进制残留 (如有)
+    svc_disable_now teleproxy
+    rm -f /etc/systemd/system/teleproxy.service /etc/init.d/teleproxy /usr/local/bin/teleproxy /usr/local/bin/teleproxy.bak
+    rm -rf "$TP_DIR"
+    if command -v userdel >/dev/null 2>&1; then userdel teleproxy 2>/dev/null || true
+    elif command -v deluser >/dev/null 2>&1; then deluser teleproxy 2>/dev/null || true; fi
+    [ "$INIT_SYS" = systemd ] && systemctl daemon-reload 2>/dev/null || true
+    green "Teleproxy 已彻底卸载 (Docker 引擎本身保留)"
+}
+
+# ============================================================================
+# 查看日志 (通用, 不强依赖 journalctl)
+# ============================================================================
+follow_log() {
+    yellow "正在实时跟踪日志, 按 Ctrl+C 返回日志菜单 ..."
+    (
+        trap 'exit 0' INT
+        "$@"
+    ) || true
+    echo
+}
+
+view_logs() {
+    while true; do
+        clear
+        printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
+        printf " ${C_FRAME}│${C_RST}  ${C_BOLD}运行与更新日志查看${C_RST}  ${C_DIM}(输入 0 返回主菜单)${C_RST}\n"
+        printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
+        ui_top "服务运行日志"
+        ui_opt 1 "sing-box 运行日志"       "最近 80 行 + systemd 异常记录"
+        ui_opt 2 "sing-box 实时日志"       "实时滚动, 按 Ctrl+C 返回"
+        ui_opt 3 "AdGuardHome 服务日志"    "最近 80 行"
+        ui_opt 4 "Teleproxy 容器日志"      "docker logs 最近 80 行"
+        ui_grp "维护与安全日志"
+        ui_opt 5 "软件每周自动更新日志"    "$UPD_LOG"
+        ui_opt 6 "DNS 看门狗切换日志"      "$DNS_LOG"
+        ui_opt 7 "系统安全补丁自动安装日志"
+        ui_opt 8 "系统漏洞 / 安全更新报告" "$VULN_LOG"
+        ui_grp "返回"
+        ui_opt 0 "返回主菜单" "" "muted"
+        ui_end
+        echo
+        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请选择日志 [0-8]: ")" lc
+        echo
+        case $lc in
+            1)
+                if [ -s "$SB_LOG" ]; then
+                    purple "=== $SB_LOG (最近 80 行) ==="
+                    tail -n 80 "$SB_LOG"
+                else
+                    yellow "$SB_LOG 暂无内容"
+                fi
+                if [ "$INIT_SYS" = systemd ]; then
+                    echo
+                    purple "=== systemd 启动/异常记录 (最近 20 行) ==="
+                    journalctl -u sing-box -n 20 --no-pager 2>/dev/null || true
+                fi
+                pause
+                ;;
+            2)
+                if [ -f "$SB_LOG" ]; then
+                    follow_log tail -n 30 -f "$SB_LOG"
+                elif [ "$INIT_SYS" = systemd ]; then
+                    follow_log journalctl -u sing-box -n 30 -f
+                else
+                    yellow "未找到 sing-box 日志文件"; pause
+                fi
+                ;;
+            3)
+                if [ "$INIT_SYS" = systemd ]; then
+                    journalctl -u AdGuardHome -n 80 --no-pager 2>/dev/null || yellow "暂无 AdGuardHome 日志"
+                elif [ -f /var/log/messages ]; then
+                    grep -i AdGuardHome /var/log/messages | tail -n 80 || yellow "暂无 AdGuardHome 日志"
+                else
+                    "$AGH_DIR/AdGuardHome" -s status 2>&1 || yellow "暂无 AdGuardHome 日志"
+                fi
+                pause
+                ;;
+            4)
+                if command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
+                    docker logs --tail 80 "$TP_NAME" 2>&1
+                else
+                    yellow "未检测到运行中的 Teleproxy 容器"
+                fi
+                pause
+                ;;
+            5)
+                if [ -s "$UPD_LOG" ]; then
+                    tail -n 80 "$UPD_LOG"
+                elif [ "$INIT_SYS" = systemd ]; then
+                    journalctl -t sb-autoupdate -n 80 --no-pager 2>/dev/null || yellow "暂无自动更新日志"
+                else
+                    yellow "暂无自动更新日志"
+                fi
+                pause
+                ;;
+            6)
+                if [ -s "$DNS_LOG" ]; then
+                    tail -n 80 "$DNS_LOG"
+                elif [ "$INIT_SYS" = systemd ]; then
+                    journalctl -t sb-dns -n 80 --no-pager 2>/dev/null || yellow "暂无 DNS 看门狗日志"
+                else
+                    yellow "暂无 DNS 看门狗日志"
+                fi
+                pause
+                ;;
+            7)
+                if [ -f /var/log/unattended-upgrades/unattended-upgrades.log ]; then
+                    tail -n 80 /var/log/unattended-upgrades/unattended-upgrades.log
+                elif [ -f "$OS_UPD_LOG" ]; then
+                    tail -n 80 "$OS_UPD_LOG"
+                elif [ "$INIT_SYS" = systemd ] && [ "$PKG_MGR" = dnf ]; then
+                    journalctl -u dnf-automatic -n 80 --no-pager 2>/dev/null || yellow "暂无 dnf-automatic 日志"
+                elif [ -f /var/log/yum.log ]; then
+                    tail -n 80 /var/log/yum.log
+                else
+                    yellow "暂无系统自动补丁日志"
+                fi
+                pause
+                ;;
+            8)
+                if [ -f "$VULN_LOG" ]; then
+                    head -n 100 "$VULN_LOG"
+                    local lines; lines=$(wc -l <"$VULN_LOG")
+                    [ "$lines" -gt 100 ] && yellow "(共 $lines 行, 仅显示前 100 行, 完整文件: $VULN_LOG)"
+                else
+                    yellow "暂无扫描报告, 请先执行主菜单第 6 项"
+                fi
+                pause
+                ;;
+            0) return ;;
+            *) red "无效选择"; sleep 1 ;;
+        esac
+    done
+}
+
+# ============================================================================
+# 状态 / 主菜单
+# ============================================================================
+os_autoupdate_status() {
+    case $PKG_MGR in
+        apt)    svc_is_active apt-daily-upgrade.timer && [ -f /etc/apt/apt.conf.d/20auto-upgrades ] && echo "已启用 (unattended-upgrades)" || echo "未启用" ;;
+        dnf)    svc_is_active dnf-automatic.timer && echo "已启用 (dnf-automatic)" || echo "未启用" ;;
+        yum)    svc_is_active yum-cron && echo "已启用 (yum-cron)" || echo "未启用" ;;
+        apk)    cron_has os-upgrade && echo "已启用 (cron)" || echo "未启用" ;;
+        *)      (svc_is_active sb-os-upgrade.timer || cron_has os-upgrade) && echo "已启用" || echo "未启用" ;;
+    esac
+}
+
+get_mem_avail_mb() {
+    awk '/^MemAvailable:/{printf "%d\n", int($2/1024); f=1; exit} END{if(!f) print 0}' /proc/meminfo 2>/dev/null || echo 0
+}
+
+get_disk_avail() {
+    df -Ph / 2>/dev/null | awk 'NR==2{print $4}' || echo "?"
+}
+
+show_status() {
+    load_state
+    local mem_t mem_a sw_t dsk os_st sb_s agh_s tp_s upd_s
+    mem_t=$(get_mem_mb); mem_a=$(get_mem_avail_mb); sw_t=$(get_swap_mb); dsk=$(get_disk_avail)
+
+    if [ -x "$SB_BIN" ]; then
+        local sb_v sb_dns
+        sb_v=$("$SB_BIN" version 2>/dev/null | awk 'NR==1{print $3}')
+        sb_dns=$(cat "$WORK_DIR/dns.active" 2>/dev/null || echo system)
+        sb_s="$(svc_is_active sing-box && ui_dot_on || ui_dot_off) sing-box ${C_DIM}v${sb_v:-?}(${sb_dns})${C_RST}"
+    else
+        sb_s="$(ui_dot_dim) ${C_DIM}sing-box 未装${C_RST}"
+    fi
+
+    if [ -d "$AGH_DIR" ]; then
+        agh_s="$(svc_is_active AdGuardHome && ui_dot_on || ui_dot_off) AGH ${C_DIM}:${AGH_DNS_PORT}${C_RST}"
+    else
+        agh_s="$(ui_dot_dim) ${C_DIM}AGH 未装${C_RST}"
+    fi
+
+    if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1; then
+        local tp_st tp_p
+        tp_st=$(docker inspect -f '{{.State.Status}}' "$TP_NAME" 2>/dev/null || echo stopped)
+        tp_p=$(awk -F= '/^TP_PORT=/{print $2}' "$TP_ENV" 2>/dev/null)
+        tp_s="$([ "$tp_st" = running ] && ui_dot_on || ui_dot_off) Teleproxy ${C_DIM}:${tp_p:-?}${C_RST}"
+    else
+        tp_s="$(ui_dot_dim) ${C_DIM}Teleproxy 未装${C_RST}"
+    fi
+
+    os_st=$(os_autoupdate_status)
+    if [[ $os_st == 已启用* ]]; then
+        os_st="$(ui_dot_on) 系统补丁"
+    else
+        os_st="$(ui_dot_dim) ${C_DIM}系统补丁未启${C_RST}"
+    fi
+
+    if sw_autoupdate_enabled; then
+        upd_s="$(ui_dot_on) 软件周更 ${C_DIM}(周日 ${UPDATE_TIME:-04:00})${C_RST}"
+    else
+        upd_s="$(ui_dot_dim) ${C_DIM}软件周更未启${C_RST}"
+    fi
+
+    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS${C_RST} ${C_DIM}·${C_RST} 代理与安全维护面板         ${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}\n"
+    printf " ${C_FRAME}├────────────────────────────────────────────────────────${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_DIM}系统${C_RST}  %s ${C_DIM}(%s · %s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS"
+    printf " ${C_FRAME}│${C_RST}  ${C_DIM}资源${C_RST}  内存 %sM ${C_DIM}(余 %sM)${C_RST} ${C_DIM}·${C_RST} Swap %sM ${C_DIM}·${C_RST} 磁盘余 %s\n" "$mem_t" "$mem_a" "$sw_t" "$dsk"
+    printf " ${C_FRAME}│${C_RST}  ${C_DIM}服务${C_RST}  %b  ${C_DIM}│${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$sb_s" "$agh_s" "$tp_s"
+    printf " ${C_FRAME}│${C_RST}  ${C_DIM}定时${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$os_st" "$upd_s"
+    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
+}
+
+main_menu() {
+    while true; do
+        clear
+        show_status
+        echo
+        ui_top "代理节点" "(sing-box)"
+        ui_opt 1  "安装 sing-box"            "VLESS-Reality / Hysteria2 / TUIC"
+        ui_opt 2  "彻底卸载 sing-box"        "删除程序、配置、证书及全部日志" "danger"
+        ui_opt 3  "查看节点链接"             "显示已保存的 sing-box 链接"
+
+        ui_grp "系统安全与小机器优化" "(${PKG_MGR})"
+        ui_opt 4  "开启系统自动打补丁"       "每日自动安装安全更新并清理旧内核"
+        ui_opt 5  "立即升级系统软件"         "升级软件包并重启受影响服务"
+        ui_opt 6  "扫描系统漏洞 / 安全更新"  "Debian 用 debsecan, 其余查安全源"
+        ui_opt 19 "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
+
+        ui_grp "软件更新" "(sing-box / AdGuardHome / Teleproxy)"
+        ui_opt 7  "开启/修改每周自动更新时间" "支持自定义几点, 回车默认 04:00"
+        ui_opt 8  "关闭每周自动更新"
+        ui_opt 9  "立即更新 sing-box 内核"
+        ui_opt 10 "立即更新 AdGuardHome"
+
+        ui_grp "去广告 DNS" "(AdGuardHome · adblockdns + anti-AD)"
+        ui_opt 11 "安装并接入 sing-box"      "监听 127.0.0.1:5353 + 自检 + 看门狗"
+        ui_opt 12 "订阅 / 校验去广告规则"
+        ui_opt 13 "卸载 AdGuardHome"         "自动切回系统 DNS" "danger"
+
+        ui_grp "Telegram 代理" "(Teleproxy Docker · Fake-TLS)"
+        ui_opt 14 "部署 Teleproxy"           "Direct-to-DC + Fake-TLS 伪装"
+        ui_opt 15 "查看连接链接与二维码"
+        ui_opt 16 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
+        ui_opt 17 "卸载 Teleproxy"           "删除容器与配置" "danger"
+
+        ui_grp "日志与退出"
+        ui_opt 18 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
+        ui_opt 0  "退出面板"                 "" "muted"
+        ui_end
+        echo
+        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-19]: ")" choice
+        echo
+        case $choice in
+            1) install_singbox; pause ;;
+            2) uninstall_singbox; pause ;;
+            3) show_nodes; pause ;;
+            4) enable_os_autoupdate; pause ;;
+            5) upgrade_now; pause ;;
+            6) scan_vuln; pause ;;
+            7) enable_sw_autoupdate; pause ;;
+            8) disable_sw_autoupdate; pause ;;
+            9) update_singbox_now; pause ;;
+            10) update_agh_now; pause ;;
+            11) setup_agh; pause ;;
+            12) agh_subscribe; pause ;;
+            13) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
+            14) install_teleproxy; pause ;;
+            15) show_teleproxy_link; pause ;;
+            16) update_teleproxy_now; pause ;;
+            17) uninstall_teleproxy; pause ;;
+            18) view_logs ;;
+            19) setup_swap; pause ;;
+            0) exit 0 ;;
+            *) red "无效选择"; sleep 1 ;;
+        esac
+    done
+}
+
+# 创建快捷命令 q / Q -> /usr/local/bin/q-plus.sh (本地副本, 不联网拉取第三方脚本)
+setup_shortcut() {
+    local src=${BASH_SOURCE[0]:-$0} name link
+    mkdir -p /usr/local/bin
+    if [ -f "$src" ] && [ -r "$src" ] && [ ! "$src" -ef "$SHORTCUT_BIN" ]; then
+        cp -f "$src" "$SHORTCUT_BIN" && chmod 755 "$SHORTCUT_BIN"
+    fi
+    if [ -x "$SHORTCUT_BIN" ]; then
+        for name in q Q; do
+            link="/usr/local/bin/$name"
+            if [ ! -e "$link" ] || [ -L "$link" ]; then
+                ln -sf "$SHORTCUT_BIN" "$link" 2>/dev/null || true
+            fi
+        done
+        rm -f /usr/local/bin/sb-plus.sh 2>/dev/null || true
+        hash -r 2>/dev/null || true
+    fi
+}
+
+check_env
+setup_shortcut
+load_state
+main_menu
