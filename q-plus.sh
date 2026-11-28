@@ -18,6 +18,7 @@ export LANG=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
 # ----------------------------- 常量 -----------------------------------------
+SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
 WORK_DIR=/etc/sing-box
 CONF_DIR=$WORK_DIR/conf
@@ -1210,12 +1211,12 @@ uninstall_singbox() {
 }
 
 # ============================================================================
-# 系统安全补丁 (跨发行版) 与漏洞扫描
+# 系统安全补丁 (跨发行版, 内核更新后自动重启) 与漏洞扫描
 # ============================================================================
 enable_os_autoupdate() {
     case $PKG_MGR in
         apt)
-            purple "配置 Debian/Ubuntu 系统安全补丁每日自动安装 (unattended-upgrades + needrestart) ..."
+            purple "配置 Debian/Ubuntu 系统安全补丁每日自动安装 (unattended-upgrades + needrestart + 自动重启) ..."
             pkg_install_raw unattended-upgrades needrestart || { red "安装失败"; return 1; }
             echo 'unattended-upgrades unattended-upgrades/enable_auto_updates boolean true' | debconf-set-selections 2>/dev/null || true
             cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
@@ -1225,49 +1226,70 @@ EOF
             cat >/etc/apt/apt.conf.d/52sb-unattended-upgrades <<'EOF'
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "now";
 EOF
             mkdir -p /etc/needrestart/conf.d
             echo "\$nrconf{restart} = 'a';" >/etc/needrestart/conf.d/50-sb-auto.conf
             svc_enable_now apt-daily.timer
             svc_enable_now apt-daily-upgrade.timer
-            green "系统安全补丁每日自动安装已开启, 当前生效配置:"
-            apt-config dump | grep -E 'APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::Remove-Unused' | sed 's/^/  /'
+            green "系统安全补丁每日自动安装与自动重启已开启, 当前生效配置:"
+            apt-config dump | grep -E 'APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::(Remove-Unused|Automatic-Reboot)' | sed 's/^/  /'
             ;;
         dnf)
-            purple "配置 RHEL/Rocky/Alma/Fedora 安全补丁自动安装 (dnf-automatic) ..."
+            purple "配置 RHEL/Rocky/Alma/Fedora 安全补丁自动安装 (dnf-automatic + 自动重启) ..."
             pkg_install_raw dnf-automatic || { red "dnf-automatic 安装失败"; return 1; }
             if [ -f /etc/dnf/automatic.conf ]; then
                 sed -i 's/^upgrade_type.*/upgrade_type = security/' /etc/dnf/automatic.conf
                 sed -i 's/^apply_updates.*/apply_updates = yes/' /etc/dnf/automatic.conf
             fi
+            if [ "$INIT_SYS" = systemd ]; then
+                mkdir -p /etc/systemd/system/dnf-automatic.service.d
+                cat >/etc/systemd/system/dnf-automatic.service.d/sb-reboot.conf <<'EOF'
+[Service]
+ExecStartPost=/bin/sh -c 'dnf needs-restarting -r >/dev/null 2>&1; [ $? -eq 1 ] && systemctl reboot || true'
+EOF
+                systemctl daemon-reload
+            fi
             svc_enable_now dnf-automatic.timer
-            green "dnf-automatic 安全补丁自动安装已开启"
+            green "dnf-automatic 安全补丁自动安装与自动重启已开启"
             ;;
         yum)
-            purple "配置 CentOS/RHEL 安全补丁自动安装 (yum-cron) ..."
-            pkg_install_raw yum-cron || { red "yum-cron 安装失败"; return 1; }
+            purple "配置 CentOS/RHEL 安全补丁自动安装 (yum-cron + 自动重启) ..."
+            pkg_install_raw yum-cron yum-utils || pkg_install_raw yum-cron || { red "yum-cron 安装失败"; return 1; }
             if [ -f /etc/yum/yum-cron.conf ]; then
                 sed -i 's/^update_cmd.*/update_cmd = security/' /etc/yum/yum-cron.conf
                 sed -i 's/^apply_updates.*/apply_updates = yes/' /etc/yum/yum-cron.conf
             fi
+            if [ -d /etc/cron.daily ]; then
+                cat >/etc/cron.daily/99-sb-reboot-check <<'EOF'
+#!/bin/sh
+if command -v needs-restarting >/dev/null 2>&1; then
+    needs-restarting -r >/dev/null 2>&1
+    [ $? -eq 1 ] && reboot
+fi
+EOF
+                chmod 755 /etc/cron.daily/99-sb-reboot-check
+            fi
             svc_enable_now yum-cron
-            green "yum-cron 安全补丁自动安装已开启"
+            green "yum-cron 安全补丁自动安装与自动重启已开启"
             ;;
         apk)
-            purple "配置 Alpine 每日自动更新 (cron) ..."
-            cron_set os-upgrade "30 3 * * * apk update -q && apk upgrade >> $OS_UPD_LOG 2>&1"
-            green "已配置每日 03:30 自动执行 apk upgrade (日志: $OS_UPD_LOG)"
+            purple "配置 Alpine 每日自动更新与内核更新自动重启 (cron) ..."
+            cron_set os-upgrade "30 3 * * * /bin/sh -c 'apk update -q && apk upgrade >> $OS_UPD_LOG 2>&1 && { [ -d \"/lib/modules/\$(uname -r)\" ] || reboot; }'"
+            green "已配置每日 03:30 自动执行 apk upgrade, 内核更新后自动重启 (日志: $OS_UPD_LOG)"
             ;;
         zypper)
-            purple "配置 openSUSE 每日安全补丁自动安装 ..."
+            purple "配置 openSUSE 每日安全补丁自动安装与自动重启 ..."
             if [ "$INIT_SYS" = systemd ]; then
                 cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
 [Unit]
-Description=Daily openSUSE security patches
+Description=Daily openSUSE security patches with auto reboot
 After=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'zypper --non-interactive patch --category security >> $OS_UPD_LOG 2>&1'
+ExecStart=/bin/sh -c 'zypper --non-interactive patch --category security >> $OS_UPD_LOG 2>&1; zypper needs-rebooting >/dev/null 2>&1; [ \$? -eq 102 ] && systemctl reboot || true'
 EOF
                 cat >/etc/systemd/system/sb-os-upgrade.timer <<'EOF'
 [Unit]
@@ -1281,21 +1303,21 @@ EOF
                 systemctl daemon-reload
                 systemctl enable --now sb-os-upgrade.timer >/dev/null 2>&1
             else
-                cron_set os-upgrade "30 3 * * * zypper --non-interactive patch --category security >> $OS_UPD_LOG 2>&1"
+                cron_set os-upgrade "30 3 * * * /bin/sh -c 'zypper --non-interactive patch --category security >> $OS_UPD_LOG 2>&1; zypper needs-rebooting >/dev/null 2>&1; [ \$? -eq 102 ] && reboot || true'"
             fi
-            green "openSUSE 每日安全补丁自动安装已开启 (日志: $OS_UPD_LOG)"
+            green "openSUSE 每日安全补丁自动安装与自动重启已开启 (日志: $OS_UPD_LOG)"
             ;;
         pacman)
             yellow "Arch Linux 为滚动发行版, 官方不建议无人值守自动全量升级 (pacman -Syu)。"
             yellow "建议定期手动执行菜单第 5 项升级, 或确认要开启每周自动升级。"
-            ask_yn "仍要开启每周日 03:30 自动执行 pacman -Syu? [y/N]" n || return 0
+            ask_yn "仍要开启每周日 03:30 自动执行 pacman -Syu (内核更新后自动重启)? [y/N]" n || return 0
             cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
 [Unit]
-Description=Weekly Arch Linux upgrade
+Description=Weekly Arch Linux upgrade with auto reboot
 After=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'pacman -Syu --noconfirm >> $OS_UPD_LOG 2>&1'
+ExecStart=/bin/sh -c 'pacman -Syu --noconfirm >> $OS_UPD_LOG 2>&1 && { [ -d "/usr/lib/modules/\$(uname -r)" ] || systemctl reboot; }'
 EOF
             cat >/etc/systemd/system/sb-os-upgrade.timer <<'EOF'
 [Unit]
@@ -1308,13 +1330,14 @@ WantedBy=timers.target
 EOF
             systemctl daemon-reload
             systemctl enable --now sb-os-upgrade.timer >/dev/null 2>&1
-            green "Arch Linux 每周自动升级已开启 (日志: $OS_UPD_LOG)"
+            green "Arch Linux 每周自动升级与自动重启已开启 (日志: $OS_UPD_LOG)"
             ;;
     esac
-    yellow "提示: 内核更新后需手动重启 (reboot) 才会生效。"
+    green "已配置自动重启: 每日自动安全更新涉及内核或核心组件时, 将自动重启 (reboot) 使更新生效。"
 }
 
 upgrade_now() {
+    local need_reboot=0
     purple "立即升级系统软件包并应用补丁 ($PKG_MGR) ..."
     case $PKG_MGR in
         apt)
@@ -1323,31 +1346,48 @@ upgrade_now() {
             command -v needrestart >/dev/null 2>&1 || pkg_install_raw needrestart || true
             if command -v needrestart >/dev/null 2>&1; then
                 needrestart -r a 2>/dev/null || true
-                needrestart -b 2>/dev/null | grep -qE 'NEEDRESTART-KSTA: [23]' && yellow "内核已更新, 需要重启服务器后才会生效: reboot"
+                needrestart -b 2>/dev/null | grep -qE 'NEEDRESTART-KSTA: [23]' && need_reboot=1
             fi
+            [ -f /var/run/reboot-required ] && need_reboot=1
             ;;
         dnf)
             dnf -y upgrade || { red "dnf upgrade 失败"; return 1; }
             dnf clean all >/dev/null 2>&1 || true
             if dnf needs-restarting -r >/dev/null 2>&1; then :; else
-                [ "$?" -eq 1 ] && yellow "有核心组件或内核已更新, 建议重启服务器: reboot"
+                [ "$?" -eq 1 ] && need_reboot=1
             fi
             ;;
         yum)
             yum -y update || { red "yum update 失败"; return 1; }
             yum clean all >/dev/null 2>&1 || true
+            if command -v needs-restarting >/dev/null 2>&1; then
+                local rc=0
+                needs-restarting -r >/dev/null 2>&1 || rc=$?
+                [ "$rc" -eq 1 ] && need_reboot=1
+            fi
             ;;
         apk)
             apk update && apk upgrade || { red "apk upgrade 失败"; return 1; }
+            [ -d "/lib/modules/$(uname -r)" ] || need_reboot=1
             ;;
         pacman)
             pacman -Syu --noconfirm || { red "pacman -Syu 失败"; return 1; }
+            [ -d "/usr/lib/modules/$(uname -r)" ] || need_reboot=1
             ;;
         zypper)
             zypper --non-interactive update || { red "zypper update 失败"; return 1; }
+            local rc=0
+            zypper needs-rebooting >/dev/null 2>&1 || rc=$?
+            [ "$rc" -eq 102 ] && need_reboot=1
             ;;
     esac
     green "系统软件包升级完成"
+    if [ "$need_reboot" -eq 1 ]; then
+        yellow "检测到内核或核心组件已更新, 需要重启生效。"
+        if ask_yn "是否立即重启服务器 (reboot)? [Y/n]" y; then
+            reboot
+        fi
+    fi
 }
 
 scan_vuln() {
@@ -1553,6 +1593,51 @@ update_teleproxy_now() {
     [ -f "$TP_ENV" ] || { red "Teleproxy (Docker) 未安装"; return 1; }
     ensure_helpers
     bash "$LIB_DIR/autoupdate.sh" teleproxy
+}
+
+update_self() {
+    command -v curl >/dev/null 2>&1 || pkg_install curl ca-certificates || { red "缺少 curl, 无法更新脚本"; return 1; }
+    local tmp
+    tmp=$(mktemp) || return 1
+    purple "正在从 GitHub 获取最新版 Q-PLUS 脚本 ..."
+    if ! curl -fsSL --retry 3 -m 30 "$SCRIPT_URL" -o "$tmp"; then
+        rm -f "$tmp"
+        red "下载失败, 请检查服务器到 GitHub 的网络连接 ($SCRIPT_URL)"
+        return 1
+    fi
+    sed -i 's/\r$//' "$tmp" 2>/dev/null || true
+    if [ ! -s "$tmp" ] || ! head -n 1 "$tmp" | grep -q '^#!/usr/bin/env bash'; then
+        rm -f "$tmp"
+        red "下载内容校验失败 (非有效 Bash 脚本), 已中止更新"
+        return 1
+    fi
+    if ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        red "新版脚本语法检查未通过, 已中止更新"
+        return 1
+    fi
+    if [ -f "$SHORTCUT_BIN" ] && cmp -s "$tmp" "$SHORTCUT_BIN"; then
+        rm -f "$tmp"
+        green "当前 Q-PLUS 脚本已是最新版本, 无需更新。"
+        return 0
+    fi
+    mkdir -p /usr/local/bin
+    [ -f "$SHORTCUT_BIN" ] && cp -p "$SHORTCUT_BIN" "$SHORTCUT_BIN.bak" 2>/dev/null || true
+    mv -f "$tmp" "$SHORTCUT_BIN"
+    chmod 755 "$SHORTCUT_BIN"
+    local src=${BASH_SOURCE[0]:-$0} name link
+    if [ -f "$src" ] && [ -w "$src" ] && [ ! "$src" -ef "$SHORTCUT_BIN" ]; then
+        cp -f "$SHORTCUT_BIN" "$src" 2>/dev/null || true
+    fi
+    for name in q Q; do
+        link="/usr/local/bin/$name"
+        if [ ! -e "$link" ] || [ -L "$link" ]; then
+            ln -sf "$SHORTCUT_BIN" "$link" 2>/dev/null || true
+        fi
+    done
+    green "Q-PLUS 脚本已更新至最新版本 (旧版备份: $SHORTCUT_BIN.bak), 正在重新加载面板 ..."
+    sleep 1
+    exec bash "$SHORTCUT_BIN"
 }
 
 # ============================================================================
@@ -2164,16 +2249,17 @@ main_menu() {
         ui_opt 3  "查看节点链接"             "显示已保存的 sing-box 链接"
 
         ui_grp "系统安全与小机器优化" "(${PKG_MGR})"
-        ui_opt 4  "开启系统自动打补丁"       "每日自动安装安全更新并清理旧内核"
+        ui_opt 4  "开启系统自动打补丁"       "每日自动安装安全更新, 内核更新自动重启"
         ui_opt 5  "立即升级系统软件"         "升级软件包并重启受影响服务"
         ui_opt 6  "扫描系统漏洞 / 安全更新"  "Debian 用 debsecan, 其余查安全源"
         ui_opt 19 "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
 
-        ui_grp "软件更新" "(sing-box / AdGuardHome / Teleproxy)"
+        ui_grp "软件与脚本更新" "(sing-box / AdGuardHome / Teleproxy / Q-PLUS)"
         ui_opt 7  "开启/修改每周自动更新时间" "支持自定义几点, 回车默认 04:00"
         ui_opt 8  "关闭每周自动更新"
         ui_opt 9  "立即更新 sing-box 内核"
         ui_opt 10 "立即更新 AdGuardHome"
+        ui_opt 20 "更新 Q-PLUS 脚本"         "从 GitHub 拉取最新版并重载面板"
 
         ui_grp "去广告 DNS" "(AdGuardHome · adblockdns + anti-AD)"
         ui_opt 11 "安装并接入 sing-box"      "监听 127.0.0.1:5353 + 自检 + 看门狗"
@@ -2191,7 +2277,7 @@ main_menu() {
         ui_opt 0  "退出面板"                 "" "muted"
         ui_end
         echo
-        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-19]: ")" choice
+        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-20]: ")" choice
         echo
         case $choice in
             1) install_singbox; pause ;;
@@ -2213,6 +2299,7 @@ main_menu() {
             17) uninstall_teleproxy; pause ;;
             18) view_logs ;;
             19) setup_swap; pause ;;
+            20) update_self; pause ;;
             0) exit 0 ;;
             *) red "无效选择"; sleep 1 ;;
         esac

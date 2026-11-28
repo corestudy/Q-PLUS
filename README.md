@@ -56,13 +56,14 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
 - 自动生成 `tg://` 与 `https://t.me/proxy` 连接链接，统计与二维码接口默认仅绑定 `127.0.0.1`。
 
 ### 4. 系统安全维护与小内存优化
-- **自动安全补丁**：按发行版启用原生安全更新（`unattended-upgrades` + `needrestart` / `dnf-automatic` / `yum-cron` / `apk` / `zypper` / 可选 `pacman`）。
+- **自动安全补丁与自动重启**：按发行版启用原生每日安全更新（`unattended-upgrades` + `needrestart` / `dnf-automatic` / `yum-cron` / `apk` / `zypper` / 可选 `pacman`），当安全更新涉及内核或核心组件时**自动重启（`reboot`）生效**。
 - **漏洞与安全更新扫描**：Debian 自动使用 `debsecan --only-fixed`，其他发行版查询对应安全公告源，报告输出至 `/var/log/sb-vuln-scan.log`。
 - **自动 Swap**：根据物理内存自动推荐大小（上限 2 GiB，保留至少 1 GiB 根分区空间），兼容 Btrfs，配置 `vm.swappiness=20` 并写入 `/etc/fstab`。
 
-### 5. 每周自动更新（带失败回滚）
+### 5. 每周自动更新与脚本自更新
 - 支持自定义每周日更新时间（默认 `04:00`），通过文件锁防止维护任务并发。
 - `sing-box` 升级前先执行配置兼容性检查（`sing-box check`），重启失败自动回滚；`Teleproxy` 镜像重建失败自动恢复旧容器；`AdGuardHome` 通过官方 API 更新并自动备份配置。
+- **一键更新脚本（菜单 `20`）**：直接从 GitHub 拉取最新 `q-plus.sh`，校验脚本头与 `bash -n` 语法后自动备份旧版并热重载面板。
 
 ### 6. 集中日志查看
 - 菜单内置日志中心，统一查看 `sing-box`（支持实时滚动）、`AdGuardHome`、`Teleproxy`、软件自动更新、DNS 看门狗、系统安全补丁与漏洞扫描报告。
@@ -74,8 +75,8 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
 | 编号 | 功能 |
 | :--- | :--- |
 | `1` – `3` | 安装 / 彻底卸载 `sing-box`、查看节点链接 |
-| `4` – `6`、`19` | 开启系统自动打补丁、立即升级系统、扫描漏洞、自动配置 Swap |
-| `7` – `10` | 开启/修改/关闭每周软件自动更新、立即更新 `sing-box` / `AdGuardHome` |
+| `4` – `6`、`19` | 开启系统自动打补丁（含自动重启）、立即升级系统、扫描漏洞、自动配置 Swap |
+| `7` – `10`、`20` | 开启/修改/关闭每周软件自动更新、立即更新 `sing-box` / `AdGuardHome` / `Q-PLUS` 脚本 |
 | `11` – `13` | 安装并接入 `AdGuardHome`、订阅/校验去广告规则、卸载 `AdGuardHome` |
 | `14` – `17` | 部署 `Teleproxy`、查看链接与二维码、更新镜像、卸载 `Teleproxy` |
 | `18` | 查看各服务运行日志、更新日志与漏洞报告 |
@@ -103,4 +104,4 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
 1. **云厂商安全组**：脚本会自动放行系统内的 `ufw` / `firewalld`，若服务器位于阿里云、AWS、Oracle Cloud 等带外层防火墙的平台，请在控制台手动放行输出提示的 TCP/UDP 端口。
 2. **AdGuardHome Web 管理端口安全**：管理面板默认监听 HTTP 明文 `3000` 端口。初始化时请设置强密码；如无需公网直连，建议在安全组中封禁 `3000` 端口并改用 SSH 隧道访问（`ssh -L 3000:127.0.0.1:3000 root@<服务器IP>`）。
 3. **小内存 VPS 提示**：启用 AdGuardHome 并加载两份去广告规则（约 34 万条）会增加内存占用，建议 512MB–1GB 内存机器先使用菜单 `19` 开启 Swap。
-4. **内核更新**：系统安全补丁若包含 Linux 内核更新，需手动执行 `reboot` 后生效。
+4. **自动重启说明**：开启菜单 `4`（系统自动打补丁）后，若每日安全更新涉及 Linux 内核或核心组件，服务器会在更新完成后自动执行 `reboot` 使补丁生效（期间代理会短暂中断数十秒，重启后服务自动恢复）。
