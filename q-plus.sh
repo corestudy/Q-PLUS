@@ -4,12 +4,13 @@
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
+#   * 一键全套部署: 自动依次执行 sing-box / 系统自动补丁重启 / 软件周更 / AGH / 规则 / Teleproxy / TP自更
 #   * sing-box    : VLESS-Reality / Hysteria2 / TUIC v5 (SagerNet 官方内核, 无 Argo)
-#   * 系统补丁    : 各发行版原生自动安全更新 + 漏洞/安全更新扫描 (Debian 用 debsecan)
+#   * 系统补丁    : 各发行版原生自动安全更新 (内核更新自动重启) + 漏洞/安全更新扫描
 #   * 软件自动更新: 每周日自定义时间自动更新 sing-box / AdGuardHome / Teleproxy (失败回滚)
 #   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353) + adblockdns.txt + anti-AD
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
-#   * Teleproxy   : Telegram MTProto Docker 容器部署 (Direct-to-DC + Fake-TLS, ~8MB)
+#   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS)
 #   * 日志查看    : 集中查看各服务运行日志、自动更新日志与漏洞报告 (不依赖特定发行版)
 #
 # 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q 唤起菜单)
@@ -61,6 +62,8 @@ AGH_DNS_PORT=5353
 AGH_WEB_PORT=3000
 DNS_STRATEGY=prefer_ipv4
 UPDATE_TIME=04:00
+TP_UPDATE_TIME=04:30
+CACHED_IP=""
 
 # ----------------------------- 输出/交互 (适配深色与浅色终端) ---------------
 C_RST='\033[0m'
@@ -347,6 +350,10 @@ set_state()   { kv_set "$STATE" "$1" "$2"; }
 set_agh_env() { kv_set "$AGH_ENV" "$1" "$2" 600; }
 
 get_ip() {
+    if [ -n "$CACHED_IP" ]; then
+        echo "$CACHED_IP"
+        return 0
+    fi
     local ip=""
     ip=$(curl -4 -fsS -m 5 https://api.ipify.org 2>/dev/null) || ip=$(curl -4 -fsS -m 5 https://ipv4.icanhazip.com 2>/dev/null) || true
     ip=${ip//[$'\r\n ']/}
@@ -355,6 +362,7 @@ get_ip() {
         ip=${ip//[$'\r\n ']/}
         [ -n "$ip" ] && ip="[$ip]"
     fi
+    [ -n "$ip" ] && CACHED_IP=$ip
     echo "$ip"
 }
 
@@ -831,6 +839,7 @@ HELPER_EOF
     # ---- 3. systemd 定时器单元 (仅 systemd 系统写入; OpenRC 使用 cron) --------
     if [ "$INIT_SYS" = systemd ]; then
         local sched_time=${UPDATE_TIME:-04:00}
+        local tp_sched_time=${TP_UPDATE_TIME:-04:30}
         cat >/etc/systemd/system/sb-autoupdate.service <<EOF
 [Unit]
 Description=sing-box / AdGuardHome / Teleproxy auto update and vulnerability scan
@@ -848,6 +857,29 @@ Description=Weekly sing-box / AdGuardHome / Teleproxy update and vulnerability s
 
 [Timer]
 OnCalendar=Sun *-*-* ${sched_time}:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+        cat >/etc/systemd/system/sb-teleproxy-autoupdate.service <<EOF
+[Unit]
+Description=Teleproxy Docker image auto update
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=$LIB_DIR/autoupdate.sh teleproxy
+EOF
+        cat >/etc/systemd/system/sb-teleproxy-autoupdate.timer <<EOF
+[Unit]
+Description=Weekly Teleproxy Docker image auto update
+
+[Timer]
+OnCalendar=Sun *-*-* ${tp_sched_time}:00
 RandomizedDelaySec=5m
 Persistent=true
 
@@ -1085,10 +1117,11 @@ EOF
     fi
 }
 
-install_singbox() {
+install_singbox() { # install_singbox [auto]
+    local mode=${1:-interactive}
     if [ -x "$SB_BIN" ] && [ -f "$CONF_DIR/inbounds.json" ]; then
-        yellow "检测到已安装 sing-box。如需重装请先卸载。"
-        return
+        yellow "检测到已安装 sing-box, 跳过安装。(如需重装请先卸载)"
+        return 0
     fi
     purple "安装依赖 ..."
     pkg_install curl ca-certificates openssl jq tar iproute || { red "依赖安装失败"; return 1; }
@@ -1150,10 +1183,14 @@ EOF
 
     if [ "$(get_swap_mb)" -eq 0 ] && [ "$(get_mem_mb)" -le 1024 ]; then
         local rec_sw; rec_sw=$(calc_swap_mb "$(get_mem_mb)")
-        if ask_yn "检测到本机内存较小 ($(get_mem_mb)Mi) 且无 Swap, 是否自动创建 ${rec_sw}Mi Swap (上限 2G, 防 OOM)? [Y/n]" y; then
+        if [ "$mode" = auto ]; then
+            purple "检测到本机内存较小 ($(get_mem_mb)Mi) 且无 Swap, 自动创建 ${rec_sw}Mi Swap 防 OOM ..."
+            setup_swap auto || true
+        elif ask_yn "检测到本机内存较小 ($(get_mem_mb)Mi) 且无 Swap, 是否自动创建 ${rec_sw}Mi Swap (上限 2G, 防 OOM)? [Y/n]" y; then
             setup_swap auto
         fi
     fi
+    [ "$mode" = auto ] && return 0
     if ask_yn "是否开启系统安全补丁自动安装? [Y/n]" y; then enable_os_autoupdate; fi
     if ask_yn "是否开启每周日自动更新已装代理软件 (sing-box / AdGuardHome / Teleproxy)? [Y/n]" y; then enable_sw_autoupdate; fi
     if ask_yn "是否安装 AdGuardHome 去广告 (adblockdns + anti-AD)? [Y/n]" y; then setup_agh; fi
@@ -1213,7 +1250,8 @@ uninstall_singbox() {
 # ============================================================================
 # 系统安全补丁 (跨发行版, 内核更新后自动重启) 与漏洞扫描
 # ============================================================================
-enable_os_autoupdate() {
+enable_os_autoupdate() { # enable_os_autoupdate [auto]
+    local mode=${1:-interactive}
     case $PKG_MGR in
         apt)
             purple "配置 Debian/Ubuntu 系统安全补丁每日自动安装 (unattended-upgrades + needrestart + 自动重启) ..."
@@ -1309,8 +1347,10 @@ EOF
             ;;
         pacman)
             yellow "Arch Linux 为滚动发行版, 官方不建议无人值守自动全量升级 (pacman -Syu)。"
-            yellow "建议定期手动执行菜单第 5 项升级, 或确认要开启每周自动升级。"
-            ask_yn "仍要开启每周日 03:30 自动执行 pacman -Syu (内核更新后自动重启)? [y/N]" n || return 0
+            if [ "$mode" != auto ]; then
+                yellow "建议定期手动执行菜单第 5 项升级, 或确认要开启每周自动升级。"
+                ask_yn "仍要开启每周日 03:30 自动执行 pacman -Syu (内核更新后自动重启)? [y/N]" n || return 0
+            fi
             cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
 [Unit]
 Description=Weekly Arch Linux upgrade with auto reboot
@@ -1534,17 +1574,22 @@ sw_autoupdate_enabled() {
     fi
 }
 
-enable_sw_autoupdate() {
+enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
+    local mode=${1:-interactive}
     load_state
     pkg_install curl jq ca-certificates || return 1
     local cur_t=${UPDATE_TIME:-04:00} inp parsed hh mm
-    while true; do
-        read -rp "请输入每周日自动更新的时间 (输入 0-23 代表整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
-        if parsed=$(parse_time "$inp" "$cur_t"); then
-            break
-        fi
-        red "时间格式无效, 请输入 0-23 (例如 3) 或 HH:MM (例如 03:30)"
-    done
+    if [ "$mode" = auto ]; then
+        parsed=$cur_t
+    else
+        while true; do
+            read -rp "请输入每周日自动更新的时间 (输入 0-23 代表整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
+            if parsed=$(parse_time "$inp" "$cur_t"); then
+                break
+            fi
+            red "时间格式无效, 请输入 0-23 (例如 3) 或 HH:MM (例如 03:30)"
+        done
+    fi
 
     mkdir -p "$LIB_DIR"
     kv_set "$SCHED_ENV" UPDATE_TIME "$parsed"
@@ -1563,7 +1608,7 @@ enable_sw_autoupdate() {
         green "已通过 cron 开启每周日 ${parsed} 自动更新: sing-box / AdGuardHome / Teleproxy, 并扫描一次系统漏洞"
     fi
     echo "  说明: 仅更新本机已安装的软件; sing-box 和 Teleproxy 升级失败会自动回滚。"
-    echo "  日志: $UPD_LOG (主菜单选 18 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 19 查看)"
 }
 
 disable_sw_autoupdate() {
@@ -1593,6 +1638,77 @@ update_teleproxy_now() {
     [ -f "$TP_ENV" ] || { red "Teleproxy (Docker) 未安装"; return 1; }
     ensure_helpers
     bash "$LIB_DIR/autoupdate.sh" teleproxy
+}
+
+tp_autoupdate_enabled() {
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl is-enabled --quiet sb-teleproxy-autoupdate.timer 2>/dev/null
+    else
+        cron_has teleproxy-autoupdate
+    fi
+}
+
+enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
+    local mode=${1:-interactive}
+    load_state
+    local cur_t=${TP_UPDATE_TIME:-04:30} inp parsed hh mm
+    if [ "$mode" = auto ]; then
+        parsed=$cur_t
+    else
+        while true; do
+            read -rp "请输入每周日 Teleproxy 自动更新的时间 (输入 0-23 代表整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
+            if parsed=$(parse_time "$inp" "$cur_t"); then
+                break
+            fi
+            red "时间格式无效, 请输入 0-23 (例如 4) 或 HH:MM (例如 04:30)"
+        done
+    fi
+
+    mkdir -p "$LIB_DIR"
+    kv_set "$SCHED_ENV" TP_UPDATE_TIME "$parsed"
+    TP_UPDATE_TIME=$parsed
+    ensure_helpers
+
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl enable --now sb-teleproxy-autoupdate.timer >/dev/null 2>&1
+        systemctl restart sb-teleproxy-autoupdate.timer >/dev/null 2>&1
+        green "已开启 Teleproxy 独立自动更新: 每周日 ${parsed} (±5分钟) 自动拉取最新镜像并安全重建 (失败自动回滚)"
+        systemctl list-timers sb-teleproxy-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
+    else
+        hh=$((10#${parsed%:*}))
+        mm=$((10#${parsed#*:}))
+        cron_set teleproxy-autoupdate "${mm} ${hh} * * 0 /usr/bin/env bash $LIB_DIR/autoupdate.sh teleproxy >/dev/null 2>&1"
+        green "已通过 cron 开启 Teleproxy 独立自动更新: 每周日 ${parsed} 自动拉取最新镜像并安全重建 (失败自动回滚)"
+    fi
+    echo "  日志: $UPD_LOG (主菜单选 19 查看)"
+}
+
+disable_teleproxy_autoupdate() {
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl disable --now sb-teleproxy-autoupdate.timer >/dev/null 2>&1 || true
+    else
+        cron_del teleproxy-autoupdate
+    fi
+    yellow "已关闭 Teleproxy 独立自动更新定时任务"
+}
+
+manage_teleproxy_autoupdate() {
+    load_state
+    if tp_autoupdate_enabled; then
+        local c
+        green "当前 Teleproxy 自动更新已开启 (每周日 ${TP_UPDATE_TIME:-04:30})"
+        echo "1. 修改自动更新时间"
+        echo "2. 关闭 Teleproxy 自动更新"
+        echo "0. 返回"
+        read -rp "请选择: " c
+        case $c in
+            1) enable_teleproxy_autoupdate ;;
+            2) disable_teleproxy_autoupdate ;;
+            *) return 0 ;;
+        esac
+    else
+        enable_teleproxy_autoupdate
+    fi
 }
 
 update_self() {
@@ -1736,7 +1852,8 @@ agh_subscribe() {
     jq -r '.filters[]? | select(.enabled) | "  \(.name): \(.rules_count) 条"' <<<"$AGH_BODY"
 }
 
-setup_agh() {
+setup_agh() { # setup_agh [auto]
+    local mode=${1:-interactive}
     [ -x "$SB_BIN" ] || { red "请先安装 sing-box"; return 1; }
     load_state
     purple "安装依赖 (curl jq dnsutils) ..."
@@ -1755,6 +1872,10 @@ setup_agh() {
         [ -n "$yp" ] && { AGH_WEB_PORT=$yp; set_agh_env AGH_WEB_PORT "$yp"; }
         [ -n "$yd" ] && { AGH_DNS_PORT=$yd; set_agh_env AGH_DNS_PORT "$yd"; }
         if [ ! -f "$(agh_curlrc_path)" ]; then
+            if [ "$mode" = auto ]; then
+                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 11 输入管理员账号密码"
+                return 1
+            fi
             read -rp "AdGuardHome 管理员用户名: " u
             read -rsp "AdGuardHome 管理员密码: " pw; echo
             (umask 077; printf 'user = "%s:%s"\n' "$u" "$pw" >"$AGH_CURLRC")
@@ -1767,11 +1888,16 @@ setup_agh() {
         done
         if port_in_use "$AGH_WEB_PORT" tcp; then red "tcp/$AGH_WEB_PORT 已被占用, 请先处理"; return 1; fi
 
-        read -rp "管理员用户名 [admin]: " u; u=${u:-admin}
-        [[ $u =~ ^[A-Za-z0-9_.-]{3,32}$ ]] || { red "用户名只能含字母数字 _ . -, 3-32 位"; return 1; }
-        read -rsp "管理员密码 (8位以上, 留空自动生成): " pw; echo
-        [ -z "$pw" ] && pw=$(rand_alnum 20)
-        [[ $pw =~ ^[A-Za-z0-9._@#%+=-]{8,64}$ ]] || { red "密码仅允许字母数字及 ._@#%+=- , 8-64 位"; return 1; }
+        if [ "$mode" = auto ]; then
+            u=admin
+            pw=$(rand_alnum 20)
+        else
+            read -rp "管理员用户名 [admin]: " u; u=${u:-admin}
+            [[ $u =~ ^[A-Za-z0-9_.-]{3,32}$ ]] || { red "用户名只能含字母数字 _ . -, 3-32 位"; return 1; }
+            read -rsp "管理员密码 (8位以上, 留空自动生成): " pw; echo
+            [ -z "$pw" ] && pw=$(rand_alnum 20)
+            [[ $pw =~ ^[A-Za-z0-9._@#%+=-]{8,64}$ ]] || { red "密码仅允许字母数字及 ._@#%+=- , 8-64 位"; return 1; }
+        fi
 
         [ -d "$AGH_DIR" ] && flags="-r"
         local inst; inst=$(mktemp)
@@ -1805,8 +1931,16 @@ setup_agh() {
     fi
 
     if ! list_listening "127\.0\.0\.1:$AGH_DNS_PORT\b" | grep -q .; then
-        yellow "AdGuardHome DNS 未只监听 127.0.0.1, 修正中 ..."
-        sed -i 's/- 0.0.0.0/- 127.0.0.1/' "$AGH_DIR/AdGuardHome.yaml"
+        yellow "AdGuardHome DNS 未只监听 127.0.0.1, 修正 dns.bind_hosts 中 ..."
+        local ytmp; ytmp=$(mktemp)
+        awk '
+            /^dns:/ { in_dns=1; print; next }
+            /^[^[:space:]]/ { in_dns=0; in_bind=0 }
+            in_dns && /^  bind_hosts:/ { in_bind=1; print; next }
+            in_bind && /^  [^[:space:]-]/ { in_bind=0 }
+            in_bind { sub(/- 0\.0\.0\.0/, "- 127.0.0.1") }
+            { print }
+        ' "$AGH_DIR/AdGuardHome.yaml" >"$ytmp" && mv -f "$ytmp" "$AGH_DIR/AdGuardHome.yaml"
         "$AGH_DIR/AdGuardHome" -s restart >/dev/null 2>&1
         sleep 3
     fi
@@ -1842,7 +1976,9 @@ EOF
     echo "sing-box 监听情况:"
     list_listening sing-box | sed 's/^/  /'
 
-    agh_subscribe
+    if [ "$mode" != auto ]; then
+        agh_subscribe
+    fi
     echo
     echo "测试拦截 (被拦截的域名应返回空或 0.0.0.0): dig +short @127.0.0.1 -p $AGH_DNS_PORT doubleclick.net"
     yellow "提示: 两份规则合计约 34 万条, AdGuardHome 内存占用会增加, 小内存机器请留意。"
@@ -1886,10 +2022,11 @@ ensure_docker() {
     docker info >/dev/null 2>&1 || { red "Docker 服务未就绪, 请检查 docker 服务状态"; return 1; }
 }
 
-install_teleproxy() {
+install_teleproxy() { # install_teleproxy [auto]
+    local mode=${1:-interactive}
     if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
-        yellow "检测到已部署 Teleproxy (Docker)。如需重装请先卸载, 如需升级请选择『立即更新 Teleproxy』。"
-        return
+        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 17)"
+        return 0
     fi
 
     purple "安装依赖与检查 Docker ..."
@@ -1904,23 +2041,26 @@ install_teleproxy() {
         yellow "注意: tcp/443 已被其他程序占用, 自动推荐一个空闲端口。"
         pick_port tp_port tcp
     fi
-    read -rp "Teleproxy 监听端口 [$tp_port]: " inp
-    tp_port=${inp:-$tp_port}
-    if ! [[ $tp_port =~ ^[0-9]+$ ]] || [ "$tp_port" -lt 1 ] || [ "$tp_port" -gt 65535 ]; then
-        red "端口无效: $tp_port"; return 1
-    fi
-    if port_in_use "$tp_port" tcp; then
-        red "tcp/$tp_port 已被占用, 请换一个端口"; return 1
+    if [ "$mode" = auto ]; then
+        ee_domain=www.cloudflare.com
+    else
+        read -rp "Teleproxy 监听端口 [$tp_port]: " inp
+        tp_port=${inp:-$tp_port}
+        if ! [[ $tp_port =~ ^[0-9]+$ ]] || [ "$tp_port" -lt 1 ] || [ "$tp_port" -gt 65535 ]; then
+            red "端口无效: $tp_port"; return 1
+        fi
+        if port_in_use "$tp_port" tcp; then
+            red "tcp/$tp_port 已被占用, 请换一个端口"; return 1
+        fi
+        read -rp "Fake-TLS 伪装域名 (回车默认 www.cloudflare.com, 输入 none 关闭): " ee_domain
+        ee_domain=${ee_domain:-www.cloudflare.com}
+        [ "$ee_domain" = none ] && ee_domain=""
+        if [ -n "$ee_domain" ] && ! [[ $ee_domain =~ ^[A-Za-z0-9.-]+$ ]]; then
+            red "域名格式不合法: $ee_domain"; return 1
+        fi
     fi
 
     if port_in_use "$tp_stats" tcp; then pick_port tp_stats tcp; fi
-
-    read -rp "Fake-TLS 伪装域名 (回车默认 www.cloudflare.com, 输入 none 关闭): " ee_domain
-    ee_domain=${ee_domain:-www.cloudflare.com}
-    [ "$ee_domain" = none ] && ee_domain=""
-    if [ -n "$ee_domain" ] && ! [[ $ee_domain =~ ^[A-Za-z0-9.-]+$ ]]; then
-        red "域名格式不合法: $ee_domain"; return 1
-    fi
 
     purple "拉取 Teleproxy 官方镜像 ($tp_image) ..."
     if ! docker pull "$tp_image"; then
@@ -2006,12 +2146,13 @@ EOF
     cat "$TP_URL_FILE"
     echo
 
-    if ! sw_autoupdate_enabled; then
-        if ask_yn "是否开启每周日自动更新 (自动拉取最新镜像/内核, 涵盖 sing-box / AdGuardHome / Teleproxy)? [Y/n]" y; then
-            enable_sw_autoupdate
+    [ "$mode" = auto ] && return 0
+    if ! tp_autoupdate_enabled; then
+        if ask_yn "是否开启 Teleproxy 独立每周自动更新 (拉取最新镜像并安全重建)? [Y/n]" y; then
+            enable_teleproxy_autoupdate
         fi
     else
-        green "每周自动更新定时器已启用, 后续将自动拉取 Teleproxy 最新镜像并安全重建容器。"
+        green "Teleproxy 自动更新定时器已启用, 后续将自动拉取最新镜像并安全重建容器。"
     fi
 }
 
@@ -2023,6 +2164,12 @@ uninstall_teleproxy() {
     ask_yn "确认彻底卸载 Teleproxy (删除容器、配置与链接文件)? [y/N]" n || return
     local img=""
     [ -f "$TP_ENV" ] && img=$(awk -F= '/^TP_IMAGE=/{print $2}' "$TP_ENV")
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl disable --now sb-teleproxy-autoupdate.timer >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/sb-teleproxy-autoupdate.service /etc/systemd/system/sb-teleproxy-autoupdate.timer
+    else
+        cron_del teleproxy-autoupdate
+    fi
     if command -v docker >/dev/null 2>&1; then
         docker rm -f "$TP_NAME" "${TP_NAME}-old" >/dev/null 2>&1 || true
         if [ -n "$img" ] && ask_yn "同时删除 Teleproxy 镜像 ($img) 以释放磁盘空间? [Y/n]" y; then
@@ -2035,8 +2182,91 @@ uninstall_teleproxy() {
     rm -rf "$TP_DIR"
     if command -v userdel >/dev/null 2>&1; then userdel teleproxy 2>/dev/null || true
     elif command -v deluser >/dev/null 2>&1; then deluser teleproxy 2>/dev/null || true; fi
+    if [ ! -x "$SB_BIN" ] && [ ! -d "$AGH_DIR" ]; then
+        if [ "$INIT_SYS" = systemd ]; then
+            systemctl disable --now sb-autoupdate.timer >/dev/null 2>&1 || true
+            rm -f /etc/systemd/system/sb-autoupdate.service /etc/systemd/system/sb-autoupdate.timer
+        else
+            cron_del autoupdate
+        fi
+        rm -rf "$LIB_DIR"
+    fi
     [ "$INIT_SYS" = systemd ] && systemctl daemon-reload 2>/dev/null || true
     green "Teleproxy 已彻底卸载 (Docker 引擎本身保留)"
+}
+
+# ============================================================================
+# 一键全套部署 (自动依次执行: 1 → 4 → 7 → 11 → 12 → 14 → 15)
+# ============================================================================
+quick_deploy_all() {
+    clear
+    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS 一键全套部署${C_RST}  ${C_DIM}(自动依次执行 1 → 4 → 7 → 11 → 12 → 14 → 15)${C_RST}\n"
+    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
+    echo "即将自动执行以下 7 项任务 (全程免重复交互, 使用推荐默认配置):"
+    echo "  [1/7] 菜单  1 — 安装 sing-box (VLESS-Reality / Hysteria2 / TUIC, 小内存自动建 Swap)"
+    echo "  [2/7] 菜单  4 — 开启系统每日自动打补丁 (内核更新后自动重启)"
+    echo "  [3/7] 菜单  7 — 开启每周日 ${UPDATE_TIME:-04:00} 代理软件自动更新"
+    echo "  [4/7] 菜单 11 — 安装 AdGuardHome (127.0.0.1:5353) 并接入 sing-box + 看门狗"
+    echo "  [5/7] 菜单 12 — 订阅并自检去广告规则 (adblockdns + anti-AD)"
+    echo "  [6/7] 菜单 14 — 部署 Teleproxy Telegram 代理 (Fake-TLS: www.cloudflare.com)"
+    echo "  [7/7] 菜单 15 — 开启每周日 ${TP_UPDATE_TIME:-04:30} Teleproxy 独立自动更新"
+    echo
+    ask_yn "确认开始一键全套部署? [Y/n]" y || return 0
+
+    local steps=() status=() rc
+    run_deploy_step() {
+        local label=$1; shift
+        echo
+        skyblue "================ ${label} ================"
+        if "$@"; then
+            steps+=("$label"); status+=("OK")
+        else
+            steps+=("$label"); status+=("FAIL")
+            red "步骤执行失败: $label (继续执行后续步骤)"
+        fi
+    }
+
+    run_deploy_step "[1/7] 菜单 1  · 安装 sing-box"               install_singbox auto
+    run_deploy_step "[2/7] 菜单 4  · 开启系统自动打补丁与自动重启" enable_os_autoupdate auto
+    run_deploy_step "[3/7] 菜单 7  · 开启每周软件自动更新"         enable_sw_autoupdate auto
+    run_deploy_step "[4/7] 菜单 11 · 安装并接入 AdGuardHome"       setup_agh auto
+    run_deploy_step "[5/7] 菜单 12 · 订阅并校验去广告规则"         agh_subscribe
+    run_deploy_step "[6/7] 菜单 14 · 部署 Teleproxy"               install_teleproxy auto
+    run_deploy_step "[7/7] 菜单 15 · 开启 Teleproxy 自动更新"      enable_teleproxy_autoupdate auto
+
+    echo
+    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}一键全套部署结果汇总${C_RST}\n"
+    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
+    local idx
+    for ((idx = 0; idx < ${#steps[@]}; idx++)); do
+        if [ "${status[$idx]}" = "OK" ]; then
+            printf "  ${C_GREEN}✓${C_RST} %s\n" "${steps[$idx]}"
+        else
+            printf "  ${C_RED}✗${C_RST} %s\n" "${steps[$idx]}"
+        fi
+    done
+
+    if [ -f "$URL_FILE" ]; then
+        echo
+        green "=== sing-box 节点链接 ($URL_FILE) ==="
+        cat "$URL_FILE"
+    fi
+    if [ -f "$(agh_curlrc_path)" ]; then
+        local agh_cred
+        agh_cred=$(sed -n 's/^user = "\(.*\)"/\1/p' "$(agh_curlrc_path)" 2>/dev/null)
+        echo
+        green "=== AdGuardHome 管理面板 ==="
+        echo "  地址: http://$(get_ip):${AGH_WEB_PORT}  (建议安全组仅放行必要端口或用 SSH 隧道)"
+        [ -n "$agh_cred" ] && echo "  账号密码: $agh_cred  (保存在 $(agh_curlrc_path))"
+    fi
+    if [ -f "$TP_URL_FILE" ]; then
+        echo
+        green "=== Teleproxy Telegram 代理 ($TP_URL_FILE) ==="
+        cat "$TP_URL_FILE"
+    fi
+    echo
 }
 
 # ============================================================================
@@ -2188,7 +2418,7 @@ get_disk_avail() {
 
 show_status() {
     load_state
-    local mem_t mem_a sw_t dsk os_st sb_s agh_s tp_s upd_s
+    local mem_t mem_a sw_t dsk os_st sb_s agh_s tp_s upd_s tp_upd_s
     mem_t=$(get_mem_mb); mem_a=$(get_mem_avail_mb); sw_t=$(get_swap_mb); dsk=$(get_disk_avail)
 
     if [ -x "$SB_BIN" ]; then
@@ -2228,13 +2458,19 @@ show_status() {
         upd_s="$(ui_dot_dim) ${C_DIM}软件周更未启${C_RST}"
     fi
 
+    if tp_autoupdate_enabled; then
+        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}(周日 ${TP_UPDATE_TIME:-04:30})${C_RST}"
+    else
+        tp_upd_s="$(ui_dot_dim) ${C_DIM}TP自更未启${C_RST}"
+    fi
+
     printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
     printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS${C_RST} ${C_DIM}·${C_RST} 代理与安全维护面板         ${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}\n"
     printf " ${C_FRAME}├────────────────────────────────────────────────────────${C_RST}\n"
     printf " ${C_FRAME}│${C_RST}  ${C_DIM}系统${C_RST}  %s ${C_DIM}(%s · %s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS"
     printf " ${C_FRAME}│${C_RST}  ${C_DIM}资源${C_RST}  内存 %sM ${C_DIM}(余 %sM)${C_RST} ${C_DIM}·${C_RST} Swap %sM ${C_DIM}·${C_RST} 磁盘余 %s\n" "$mem_t" "$mem_a" "$sw_t" "$dsk"
     printf " ${C_FRAME}│${C_RST}  ${C_DIM}服务${C_RST}  %b  ${C_DIM}│${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$sb_s" "$agh_s" "$tp_s"
-    printf " ${C_FRAME}│${C_RST}  ${C_DIM}定时${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$os_st" "$upd_s"
+    printf " ${C_FRAME}│${C_RST}  ${C_DIM}定时${C_RST}  %b  ${C_DIM}│${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$os_st" "$upd_s" "$tp_upd_s"
     printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
 }
 
@@ -2243,7 +2479,10 @@ main_menu() {
         clear
         show_status
         echo
-        ui_top "代理节点" "(sing-box)"
+        ui_top "一键全套部署" "(推荐新机直接选择)"
+        ui_opt 22 "一键全套部署"             "自动依次执行 1 → 4 → 7 → 11 → 12 → 14 → 15"
+
+        ui_grp "代理节点" "(sing-box)"
         ui_opt 1  "安装 sing-box"            "VLESS-Reality / Hysteria2 / TUIC"
         ui_opt 2  "彻底卸载 sing-box"        "删除程序、配置、证书及全部日志" "danger"
         ui_opt 3  "查看节点链接"             "显示已保存的 sing-box 链接"
@@ -2252,14 +2491,14 @@ main_menu() {
         ui_opt 4  "开启系统自动打补丁"       "每日自动安装安全更新, 内核更新自动重启"
         ui_opt 5  "立即升级系统软件"         "升级软件包并重启受影响服务"
         ui_opt 6  "扫描系统漏洞 / 安全更新"  "Debian 用 debsecan, 其余查安全源"
-        ui_opt 19 "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
+        ui_opt 20 "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
 
         ui_grp "软件与脚本更新" "(sing-box / AdGuardHome / Teleproxy / Q-PLUS)"
         ui_opt 7  "开启/修改每周自动更新时间" "支持自定义几点, 回车默认 04:00"
         ui_opt 8  "关闭每周自动更新"
         ui_opt 9  "立即更新 sing-box 内核"
         ui_opt 10 "立即更新 AdGuardHome"
-        ui_opt 20 "更新 Q-PLUS 脚本"         "从 GitHub 拉取最新版并重载面板"
+        ui_opt 21 "更新 Q-PLUS 脚本"         "从 GitHub 拉取最新版并重载面板"
 
         ui_grp "去广告 DNS" "(AdGuardHome · adblockdns + anti-AD)"
         ui_opt 11 "安装并接入 sing-box"      "监听 127.0.0.1:5353 + 自检 + 看门狗"
@@ -2268,16 +2507,17 @@ main_menu() {
 
         ui_grp "Telegram 代理" "(Teleproxy Docker · Fake-TLS)"
         ui_opt 14 "部署 Teleproxy"           "Direct-to-DC + Fake-TLS 伪装"
-        ui_opt 15 "查看连接链接与二维码"
-        ui_opt 16 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
-        ui_opt 17 "卸载 Teleproxy"           "删除容器与配置" "danger"
+        ui_opt 15 "开启/管理 Teleproxy 自动更新" "每周自动拉取最新镜像并安全重建"
+        ui_opt 16 "查看连接链接与二维码"
+        ui_opt 17 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
+        ui_opt 18 "卸载 Teleproxy"           "删除容器与配置" "danger"
 
         ui_grp "日志与退出"
-        ui_opt 18 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
+        ui_opt 19 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
         ui_opt 0  "退出面板"                 "" "muted"
         ui_end
         echo
-        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-20]: ")" choice
+        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-22]: ")" choice
         echo
         case $choice in
             1) install_singbox; pause ;;
@@ -2294,12 +2534,14 @@ main_menu() {
             12) agh_subscribe; pause ;;
             13) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
             14) install_teleproxy; pause ;;
-            15) show_teleproxy_link; pause ;;
-            16) update_teleproxy_now; pause ;;
-            17) uninstall_teleproxy; pause ;;
-            18) view_logs ;;
-            19) setup_swap; pause ;;
-            20) update_self; pause ;;
+            15) manage_teleproxy_autoupdate; pause ;;
+            16) show_teleproxy_link; pause ;;
+            17) update_teleproxy_now; pause ;;
+            18) uninstall_teleproxy; pause ;;
+            19) view_logs ;;
+            20) setup_swap; pause ;;
+            21) update_self; pause ;;
+            22) quick_deploy_all; pause ;;
             0) exit 0 ;;
             *) red "无效选择"; sleep 1 ;;
         esac
