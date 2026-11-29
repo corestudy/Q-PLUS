@@ -17,6 +17,7 @@
 # ============================================================================
 export LANG=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
@@ -1348,7 +1349,7 @@ EOF
         pacman)
             yellow "Arch Linux 为滚动发行版, 官方不建议无人值守自动全量升级 (pacman -Syu)。"
             if [ "$mode" != auto ]; then
-                yellow "建议定期手动执行菜单第 5 项升级, 或确认要开启每周自动升级。"
+                yellow "建议定期手动执行菜单第 6 项升级, 或确认要开启每周自动升级。"
                 ask_yn "仍要开启每周日 03:30 自动执行 pacman -Syu (内核更新后自动重启)? [y/N]" n || return 0
             fi
             cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
@@ -1376,12 +1377,13 @@ EOF
     green "已配置自动重启: 每日自动安全更新涉及内核或核心组件时, 将自动重启 (reboot) 使更新生效。"
 }
 
-upgrade_now() {
-    local need_reboot=0
+upgrade_now() { # upgrade_now [auto]
+    local mode=${1:-interactive} need_reboot=0 rc=0
     purple "立即升级系统软件包并应用补丁 ($PKG_MGR) ..."
     case $PKG_MGR in
         apt)
             apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade || { red "apt upgrade 失败"; return 1; }
+            PKG_UPDATED=1
             apt-get clean
             command -v needrestart >/dev/null 2>&1 || pkg_install_raw needrestart || true
             if command -v needrestart >/dev/null 2>&1; then
@@ -1392,40 +1394,47 @@ upgrade_now() {
             ;;
         dnf)
             dnf -y upgrade || { red "dnf upgrade 失败"; return 1; }
+            PKG_UPDATED=1
             dnf clean all >/dev/null 2>&1 || true
-            if dnf needs-restarting -r >/dev/null 2>&1; then :; else
-                [ "$?" -eq 1 ] && need_reboot=1
-            fi
+            rc=0; dnf needs-restarting -r >/dev/null 2>&1 || rc=$?
+            [ "$rc" -eq 1 ] && need_reboot=1
             ;;
         yum)
             yum -y update || { red "yum update 失败"; return 1; }
+            PKG_UPDATED=1
             yum clean all >/dev/null 2>&1 || true
             if command -v needs-restarting >/dev/null 2>&1; then
-                local rc=0
-                needs-restarting -r >/dev/null 2>&1 || rc=$?
+                rc=0; needs-restarting -r >/dev/null 2>&1 || rc=$?
                 [ "$rc" -eq 1 ] && need_reboot=1
             fi
             ;;
         apk)
             apk update && apk upgrade || { red "apk upgrade 失败"; return 1; }
+            PKG_UPDATED=1
             [ -d "/lib/modules/$(uname -r)" ] || need_reboot=1
             ;;
         pacman)
             pacman -Syu --noconfirm || { red "pacman -Syu 失败"; return 1; }
+            PKG_UPDATED=1
             [ -d "/usr/lib/modules/$(uname -r)" ] || need_reboot=1
             ;;
         zypper)
             zypper --non-interactive update || { red "zypper update 失败"; return 1; }
-            local rc=0
-            zypper needs-rebooting >/dev/null 2>&1 || rc=$?
+            PKG_UPDATED=1
+            rc=0; zypper needs-rebooting >/dev/null 2>&1 || rc=$?
             [ "$rc" -eq 102 ] && need_reboot=1
             ;;
     esac
     green "系统软件包升级完成"
     if [ "$need_reboot" -eq 1 ]; then
-        yellow "检测到内核或核心组件已更新, 需要重启生效。"
-        if ask_yn "是否立即重启服务器 (reboot)? [Y/n]" y; then
-            reboot
+        if [ "$mode" = auto ]; then
+            AUTO_NEED_REBOOT=1
+            yellow "检测到内核或核心组件已更新, 将在全套部署完成并输出链接后提示重启生效。"
+        else
+            yellow "检测到内核或核心组件已更新, 需要重启生效。"
+            if ask_yn "是否立即重启服务器 (reboot)? [Y/n]" y; then
+                reboot
+            fi
         fi
     fi
 }
@@ -1434,7 +1443,7 @@ scan_vuln() {
     ensure_helpers
     bash "$LIB_DIR/autoupdate.sh" scan
     echo
-    yellow "修复方法: 执行主菜单第 5 项『立即升级系统软件包并打补丁』, 随后重新扫描。"
+    yellow "修复方法: 执行主菜单第 6 项『立即升级系统软件』, 随后重新扫描。"
 }
 
 # ============================================================================
@@ -1608,7 +1617,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
         green "已通过 cron 开启每周日 ${parsed} 自动更新: sing-box / AdGuardHome / Teleproxy, 并扫描一次系统漏洞"
     fi
     echo "  说明: 仅更新本机已安装的软件; sing-box 和 Teleproxy 升级失败会自动回滚。"
-    echo "  日志: $UPD_LOG (主菜单选 19 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 23 查看)"
 }
 
 disable_sw_autoupdate() {
@@ -1617,7 +1626,7 @@ disable_sw_autoupdate() {
     else
         cron_del autoupdate
     fi
-    yellow "已关闭每周日自动更新定时任务 (不影响第 4 项的系统安全补丁自动安装)"
+    yellow "已关闭每周日自动更新定时任务 (不影响第 5 项的系统安全补丁自动安装)"
 }
 
 update_singbox_now() {
@@ -1680,7 +1689,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
         cron_set teleproxy-autoupdate "${mm} ${hh} * * 0 /usr/bin/env bash $LIB_DIR/autoupdate.sh teleproxy >/dev/null 2>&1"
         green "已通过 cron 开启 Teleproxy 独立自动更新: 每周日 ${parsed} 自动拉取最新镜像并安全重建 (失败自动回滚)"
     fi
-    echo "  日志: $UPD_LOG (主菜单选 19 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 23 查看)"
 }
 
 disable_teleproxy_autoupdate() {
@@ -1873,7 +1882,7 @@ setup_agh() { # setup_agh [auto]
         [ -n "$yd" ] && { AGH_DNS_PORT=$yd; set_agh_env AGH_DNS_PORT "$yd"; }
         if [ ! -f "$(agh_curlrc_path)" ]; then
             if [ "$mode" = auto ]; then
-                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 11 输入管理员账号密码"
+                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 14 输入管理员账号密码"
                 return 1
             fi
             read -rp "AdGuardHome 管理员用户名: " u
@@ -2025,7 +2034,7 @@ ensure_docker() {
 install_teleproxy() { # install_teleproxy [auto]
     local mode=${1:-interactive}
     if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
-        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 17)"
+        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 20)"
         return 0
     fi
 
@@ -2196,25 +2205,27 @@ uninstall_teleproxy() {
 }
 
 # ============================================================================
-# 一键全套部署 (自动依次执行: 1 → 4 → 7 → 11 → 12 → 14 → 15)
+# 一键全套部署 (先升级系统软件, 再依次执行: 2 → 5 → 9 → 14 → 15 → 17 → 18)
 # ============================================================================
 quick_deploy_all() {
     clear
+    AUTO_NEED_REBOOT=0
     printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS 一键全套部署${C_RST}  ${C_DIM}(自动依次执行 1 → 4 → 7 → 11 → 12 → 14 → 15)${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS 一键全套部署${C_RST}  ${C_DIM}(6 → 2 → 5 → 9 → 14 → 15 → 17 → 18)${C_RST}\n"
     printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
-    echo "即将自动执行以下 7 项任务 (全程免重复交互, 使用推荐默认配置):"
-    echo "  [1/7] 菜单  1 — 安装 sing-box (VLESS-Reality / Hysteria2 / TUIC, 小内存自动建 Swap)"
-    echo "  [2/7] 菜单  4 — 开启系统每日自动打补丁 (内核更新后自动重启)"
-    echo "  [3/7] 菜单  7 — 开启每周日 ${UPDATE_TIME:-04:00} 代理软件自动更新"
-    echo "  [4/7] 菜单 11 — 安装 AdGuardHome (127.0.0.1:5353) 并接入 sing-box + 看门狗"
-    echo "  [5/7] 菜单 12 — 订阅并自检去广告规则 (adblockdns + anti-AD)"
-    echo "  [6/7] 菜单 14 — 部署 Teleproxy Telegram 代理 (Fake-TLS: www.cloudflare.com)"
-    echo "  [7/7] 菜单 15 — 开启每周日 ${TP_UPDATE_TIME:-04:30} Teleproxy 独立自动更新"
+    echo "即将自动执行以下 8 项任务 (全程免重复交互, 使用推荐默认配置):"
+    echo "  [1/8] 菜单  6 — 立即升级系统软件并应用补丁 (若含内核更新将在最后提示重启)"
+    echo "  [2/8] 菜单  2 — 安装 sing-box (VLESS-Reality / Hysteria2 / TUIC, 小内存自动建 Swap)"
+    echo "  [3/8] 菜单  5 — 开启系统每日自动打补丁 (内核更新后自动重启)"
+    echo "  [4/8] 菜单  9 — 开启每周日 ${UPDATE_TIME:-04:00} 代理软件自动更新"
+    echo "  [5/8] 菜单 14 — 安装 AdGuardHome (127.0.0.1:5353) 并接入 sing-box + 看门狗"
+    echo "  [6/8] 菜单 15 — 订阅并自检去广告规则 (adblockdns + anti-AD)"
+    echo "  [7/8] 菜单 17 — 部署 Teleproxy Telegram 代理 (Fake-TLS: www.cloudflare.com)"
+    echo "  [8/8] 菜单 18 — 开启每周日 ${TP_UPDATE_TIME:-04:30} Teleproxy 独立自动更新"
     echo
     ask_yn "确认开始一键全套部署? [Y/n]" y || return 0
 
-    local steps=() status=() rc
+    local steps=() status=()
     run_deploy_step() {
         local label=$1; shift
         echo
@@ -2227,13 +2238,14 @@ quick_deploy_all() {
         fi
     }
 
-    run_deploy_step "[1/7] 菜单 1  · 安装 sing-box"               install_singbox auto
-    run_deploy_step "[2/7] 菜单 4  · 开启系统自动打补丁与自动重启" enable_os_autoupdate auto
-    run_deploy_step "[3/7] 菜单 7  · 开启每周软件自动更新"         enable_sw_autoupdate auto
-    run_deploy_step "[4/7] 菜单 11 · 安装并接入 AdGuardHome"       setup_agh auto
-    run_deploy_step "[5/7] 菜单 12 · 订阅并校验去广告规则"         agh_subscribe
-    run_deploy_step "[6/7] 菜单 14 · 部署 Teleproxy"               install_teleproxy auto
-    run_deploy_step "[7/7] 菜单 15 · 开启 Teleproxy 自动更新"      enable_teleproxy_autoupdate auto
+    run_deploy_step "[1/8] 菜单  6 · 立即升级系统软件"              upgrade_now auto
+    run_deploy_step "[2/8] 菜单  2 · 安装 sing-box"                install_singbox auto
+    run_deploy_step "[3/8] 菜单  5 · 开启系统自动打补丁与自动重启" enable_os_autoupdate auto
+    run_deploy_step "[4/8] 菜单  9 · 开启每周软件自动更新"         enable_sw_autoupdate auto
+    run_deploy_step "[5/8] 菜单 14 · 安装并接入 AdGuardHome"       setup_agh auto
+    run_deploy_step "[6/8] 菜单 15 · 订阅并校验去广告规则"         agh_subscribe
+    run_deploy_step "[7/8] 菜单 17 · 部署 Teleproxy"               install_teleproxy auto
+    run_deploy_step "[8/8] 菜单 18 · 开启 Teleproxy 自动更新"      enable_teleproxy_autoupdate auto
 
     echo
     printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
@@ -2269,6 +2281,12 @@ quick_deploy_all() {
     echo
     show_required_ports brief
     echo
+    if [ "${AUTO_NEED_REBOOT:-0}" -eq 1 ]; then
+        yellow "提示: 本次系统升级包含内核或核心组件更新, 请先保存上方节点链接与账号密码。"
+        if ask_yn "是否现在重启服务器 (reboot) 使新内核生效? [y/N]" n; then
+            reboot
+        fi
+    fi
 }
 
 # ============================================================================
@@ -2507,7 +2525,7 @@ view_logs() {
                     local lines; lines=$(wc -l <"$VULN_LOG")
                     [ "$lines" -gt 100 ] && yellow "(共 $lines 行, 仅显示前 100 行, 完整文件: $VULN_LOG)"
                 else
-                    yellow "暂无扫描报告, 请先执行主菜单第 6 项"
+                    yellow "暂无扫描报告, 请先执行主菜单第 7 项"
                 fi
                 pause
                 ;;
@@ -2602,72 +2620,72 @@ main_menu() {
         show_status
         echo
         ui_top "一键全套部署" "(推荐新机直接选择)"
-        ui_opt 22 "一键全套部署"             "自动依次执行 1 → 4 → 7 → 11 → 12 → 14 → 15"
+        ui_opt 1  "一键全套部署"             "先升级系统, 再部署 2 → 5 → 9 → 14 → 15 → 17 → 18"
 
         ui_grp "代理节点" "(sing-box)"
-        ui_opt 1  "安装 sing-box"            "VLESS-Reality / Hysteria2 / TUIC"
-        ui_opt 2  "彻底卸载 sing-box"        "删除程序、配置、证书及全部日志" "danger"
-        ui_opt 3  "查看节点链接"             "显示已保存的 sing-box 链接"
+        ui_opt 2  "安装 sing-box"            "VLESS-Reality / Hysteria2 / TUIC"
+        ui_opt 3  "彻底卸载 sing-box"        "删除程序、配置、证书及全部日志" "danger"
+        ui_opt 4  "查看节点链接"             "显示已保存的 sing-box 链接"
 
         ui_grp "系统安全与小机器优化" "(${PKG_MGR})"
-        ui_opt 4  "开启系统自动打补丁"       "每日自动安装安全更新, 内核更新自动重启"
-        ui_opt 5  "立即升级系统软件"         "升级软件包并重启受影响服务"
-        ui_opt 6  "扫描系统漏洞 / 安全更新"  "Debian 用 debsecan, 其余查安全源"
-        ui_opt 20 "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
+        ui_opt 5  "开启系统自动打补丁"       "每日自动安装安全更新, 内核更新自动重启"
+        ui_opt 6  "立即升级系统软件"         "升级软件包并重启受影响服务"
+        ui_opt 7  "扫描系统漏洞 / 安全更新"  "Debian 用 debsecan, 其余查安全源"
+        ui_opt 8  "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
 
         ui_grp "软件与脚本更新" "(sing-box / AdGuardHome / Teleproxy / Q-PLUS)"
-        ui_opt 7  "开启/修改每周自动更新时间" "支持自定义几点, 回车默认 04:00"
-        ui_opt 8  "关闭每周自动更新"
-        ui_opt 9  "立即更新 sing-box 内核"
-        ui_opt 10 "立即更新 AdGuardHome"
-        ui_opt 21 "更新 Q-PLUS 脚本"         "从 GitHub 拉取最新版并重载面板"
+        ui_opt 9  "开启/修改每周自动更新时间" "支持自定义几点, 回车默认 04:00"
+        ui_opt 10 "关闭每周自动更新"
+        ui_opt 11 "立即更新 sing-box 内核"
+        ui_opt 12 "立即更新 AdGuardHome"
+        ui_opt 13 "更新 Q-PLUS 脚本"         "从 GitHub 拉取最新版并重载面板"
 
         ui_grp "去广告 DNS" "(AdGuardHome · adblockdns + anti-AD)"
-        ui_opt 11 "安装并接入 sing-box"      "监听 127.0.0.1:5353 + 自检 + 看门狗"
-        ui_opt 12 "订阅 / 校验去广告规则"
-        ui_opt 13 "卸载 AdGuardHome"         "自动切回系统 DNS" "danger"
+        ui_opt 14 "安装并接入 sing-box"      "监听 127.0.0.1:5353 + 自检 + 看门狗"
+        ui_opt 15 "订阅 / 校验去广告规则"
+        ui_opt 16 "卸载 AdGuardHome"         "自动切回系统 DNS" "danger"
 
         ui_grp "Telegram 代理" "(Teleproxy Docker · Fake-TLS)"
-        ui_opt 14 "部署 Teleproxy"           "Direct-to-DC + Fake-TLS 伪装"
-        ui_opt 15 "开启/管理 Teleproxy 自动更新" "每周自动拉取最新镜像并安全重建"
-        ui_opt 16 "查看连接链接与二维码"
-        ui_opt 17 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
-        ui_opt 18 "卸载 Teleproxy"           "删除容器与配置" "danger"
+        ui_opt 17 "部署 Teleproxy"           "Direct-to-DC + Fake-TLS 伪装"
+        ui_opt 18 "开启/管理 Teleproxy 自动更新" "每周自动拉取最新镜像并安全重建"
+        ui_opt 19 "查看连接链接与二维码"
+        ui_opt 20 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
+        ui_opt 21 "卸载 Teleproxy"           "删除容器与配置" "danger"
 
         ui_grp "诊断、日志与退出"
-        ui_opt 23 "查看需开放的端口与协议"   "列出 TCP/UDP 端口、监听状态与放行汇总"
-        ui_opt 19 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
+        ui_opt 22 "查看需开放的端口与协议"   "列出 TCP/UDP 端口、监听状态与放行汇总"
+        ui_opt 23 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
         ui_opt 0  "退出面板"                 "" "muted"
         ui_end
         echo
         read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-23]: ")" choice
         echo
         case $choice in
-            1) install_singbox; pause ;;
-            2) uninstall_singbox; pause ;;
-            3) show_nodes; pause ;;
-            4) enable_os_autoupdate; pause ;;
-            5) upgrade_now; pause ;;
-            6) scan_vuln; pause ;;
-            7) enable_sw_autoupdate; pause ;;
-            8) disable_sw_autoupdate; pause ;;
-            9) update_singbox_now; pause ;;
-            10) update_agh_now; pause ;;
-            11) setup_agh; pause ;;
-            12) agh_subscribe; pause ;;
-            13) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
-            14) install_teleproxy; pause ;;
-            15) manage_teleproxy_autoupdate; pause ;;
-            16) show_teleproxy_link; pause ;;
-            17) update_teleproxy_now; pause ;;
-            18) uninstall_teleproxy; pause ;;
-            19) view_logs ;;
-            20) setup_swap; pause ;;
-            21) update_self; pause ;;
-            22) quick_deploy_all; pause ;;
-            23) show_required_ports; pause ;;
-            0) exit 0 ;;
-            *) red "无效选择"; sleep 1 ;;
+            1)  quick_deploy_all; pause ;;
+            2)  install_singbox; pause ;;
+            3)  uninstall_singbox; pause ;;
+            4)  show_nodes; pause ;;
+            5)  enable_os_autoupdate; pause ;;
+            6)  upgrade_now; pause ;;
+            7)  scan_vuln; pause ;;
+            8)  setup_swap; pause ;;
+            9)  enable_sw_autoupdate; pause ;;
+            10) disable_sw_autoupdate; pause ;;
+            11) update_singbox_now; pause ;;
+            12) update_agh_now; pause ;;
+            13) update_self; pause ;;
+            14) setup_agh; pause ;;
+            15) agh_subscribe; pause ;;
+            16) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
+            17) install_teleproxy; pause ;;
+            18) manage_teleproxy_autoupdate; pause ;;
+            19) show_teleproxy_link; pause ;;
+            20) update_teleproxy_now; pause ;;
+            21) uninstall_teleproxy; pause ;;
+            22) show_required_ports; pause ;;
+            23) view_logs ;;
+            0)  exit 0 ;;
+            *)  red "无效选择"; sleep 1 ;;
         esac
     done
 }
