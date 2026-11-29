@@ -1716,7 +1716,7 @@ update_self() {
     local tmp
     tmp=$(mktemp) || return 1
     purple "正在从 GitHub 获取最新版 Q-PLUS 脚本 ..."
-    if ! curl -fsSL --retry 3 -m 30 "$SCRIPT_URL" -o "$tmp"; then
+    if ! curl -fsSL --retry 3 -m 30 -H 'Cache-Control: no-cache' "${SCRIPT_URL}?_=$(date +%s)" -o "$tmp"; then
         rm -f "$tmp"
         red "下载失败, 请检查服务器到 GitHub 的网络连接 ($SCRIPT_URL)"
         return 1
@@ -2267,6 +2267,128 @@ quick_deploy_all() {
         cat "$TP_URL_FILE"
     fi
     echo
+    show_required_ports brief
+    echo
+}
+
+# ============================================================================
+# 查看当前需要开放的端口与协议 (实时检测监听状态 + 可一键放行本机防火墙)
+# ============================================================================
+show_required_ports() { # show_required_ports [brief]
+    local mode=${1:-full}
+    load_state
+    local req_rules=() opt_rules=() rows=0
+    local proto_txt tag ptype pport
+
+    port_state_badge() { # port proto(tcp|udp|tcp/udp)
+        local pt=$1 pr=$2
+        case $pr in
+            tcp) port_in_use "$pt" tcp && printf "${C_GREEN}● 监听中${C_RST}" || printf "${C_YELLOW}○ 未监听${C_RST}" ;;
+            udp) port_in_use "$pt" udp && printf "${C_GREEN}● 监听中${C_RST}" || printf "${C_YELLOW}○ 未监听${C_RST}" ;;
+            *)   (port_in_use "$pt" tcp || port_in_use "$pt" udp) && printf "${C_GREEN}● 监听中${C_RST}" || printf "${C_YELLOW}○ 未监听${C_RST}" ;;
+        esac
+    }
+
+    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}当前需开放的端口与协议${C_RST}  ${C_DIM}(云安全组 / 防火墙放行参考)${C_RST}\n"
+    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
+
+    # 1. sing-box 入站端口
+    if [ -f "$CONF_DIR/inbounds.json" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            while IFS=$'\t' read -r tag ptype pport; do
+                [ -n "$pport" ] || continue
+                case $ptype in
+                    hysteria2|tuic|hysteria) proto_txt="UDP"; req_rules+=("${pport}/udp") ;;
+                    shadowsocks|mixed|socks|http) proto_txt="TCP/UDP"; req_rules+=("${pport}/tcp" "${pport}/udp") ;;
+                    *) proto_txt="TCP"; req_rules+=("${pport}/tcp") ;;
+                esac
+                printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_GREEN}[必须放行]${C_RST}\n" \
+                    "$pport" "$proto_txt" "sing-box (${tag:-$ptype})" "$(port_state_badge "$pport" "${proto_txt,,}")"
+                rows=$((rows + 1))
+            done < <(jq -r '.inbounds[]? | [(.tag // .type // "inbound"), (.type // "tcp"), (.listen_port // empty | tostring)] | @tsv' "$CONF_DIR/inbounds.json" 2>/dev/null)
+        else
+            while IFS=$'\t' read -r ptype tag pport; do
+                [ -n "$pport" ] || continue
+                case $ptype in
+                    hysteria2|tuic|hysteria) proto_txt="UDP"; req_rules+=("${pport}/udp") ;;
+                    shadowsocks|mixed|socks|http) proto_txt="TCP/UDP"; req_rules+=("${pport}/tcp" "${pport}/udp") ;;
+                    *) proto_txt="TCP"; req_rules+=("${pport}/tcp") ;;
+                esac
+                printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_GREEN}[必须放行]${C_RST}\n" \
+                    "$pport" "$proto_txt" "sing-box (${tag:-$ptype})" "$(port_state_badge "$pport" "${proto_txt,,}")"
+                rows=$((rows + 1))
+            done < <(awk '
+                /"type"[[:space:]]*:/ { s=$0; sub(/.*"type"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*/, "", s); t=s }
+                /"tag"[[:space:]]*:/  { s=$0; sub(/.*"tag"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*/, "", s); g=s }
+                /"listen_port"[[:space:]]*:/ { s=$0; sub(/.*"listen_port"[[:space:]]*:[[:space:]]*/, "", s); sub(/[^0-9].*/, "", s); if (s != "") { print t "\t" g "\t" s; t=""; g="" } }
+            ' "$CONF_DIR/inbounds.json" 2>/dev/null)
+        fi
+    fi
+
+    # 2. Teleproxy (Telegram MTProto)
+    if [ -f "$TP_ENV" ]; then
+        local tp_p tp_sp
+        tp_p=$(awk -F= '/^TP_PORT=/{print $2}' "$TP_ENV" 2>/dev/null)
+        tp_sp=$(awk -F= '/^TP_STATS_PORT=/{print $2}' "$TP_ENV" 2>/dev/null)
+        if [ -n "$tp_p" ]; then
+            req_rules+=("${tp_p}/tcp")
+            printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_GREEN}[必须放行]${C_RST}\n" \
+                "$tp_p" "TCP" "Teleproxy (MTProto)" "$(port_state_badge "$tp_p" tcp)"
+            rows=$((rows + 1))
+        fi
+        if [ -n "$tp_sp" ]; then
+            printf "  ${C_DIM}%-6s  %-7s  %-26s${C_RST}  %b  ${C_DIM}[仅本机, 勿开放公网]${C_RST}\n" \
+                "$tp_sp" "TCP" "Teleproxy (本地统计)" "$(port_state_badge "$tp_sp" tcp)"
+            rows=$((rows + 1))
+        fi
+    fi
+
+    # 3. AdGuardHome
+    if [ -d "$AGH_DIR" ] || [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
+        local agh_wp=${AGH_WEB_PORT:-3000} agh_dp=${AGH_DNS_PORT:-5353}
+        if [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
+            local yp yd
+            yp=$(awk '/^http:/{f=1;next} f&&/address:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml" | sed 's/.*://')
+            yd=$(awk '/^dns:/{f=1;next} f&&/^  port:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml")
+            [ -n "$yp" ] && agh_wp=$yp
+            [ -n "$yd" ] && agh_dp=$yd
+        fi
+        opt_rules+=("${agh_wp}/tcp")
+        printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_YELLOW}[按需放行, 建议SSH隧道]${C_RST}\n" \
+            "$agh_wp" "TCP" "AdGuardHome (Web 面板)" "$(port_state_badge "$agh_wp" tcp)"
+        printf "  ${C_DIM}%-6s  %-7s  %-26s${C_RST}  %b  ${C_DIM}[仅本机, 勿开放公网]${C_RST}\n" \
+            "$agh_dp" "TCP/UDP" "AdGuardHome (本地 DNS)" "$(port_state_badge "$agh_dp" tcp/udp)"
+        rows=$((rows + 1))
+    fi
+
+    if [ "$rows" -eq 0 ]; then
+        yellow "当前未检测到已安装的代理或管理服务, 暂无需要开放的端口。"
+        return 0
+    fi
+
+    echo
+    if [ "${#req_rules[@]}" -gt 0 ]; then
+        green "云安全组 / 防火墙【必须放行】汇总: ${req_rules[*]}"
+    fi
+    if [ "${#opt_rules[@]}" -gt 0 ]; then
+        yellow "【可选放行】Web 面板端口: ${opt_rules[*]}  (HTTP 明文, 推荐用 SSH 隧道访问)"
+    fi
+
+    local fw_state="未启用 (系统内无 ufw/firewalld 拦截)"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        fw_state="ufw 已启用"
+    elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
+        fw_state="firewalld 已启用"
+    fi
+    echo "本机防火墙状态: $fw_state"
+
+    if [ "$mode" != brief ] && [ "${#req_rules[@]}" -gt 0 ] && [[ $fw_state == *已启用 ]]; then
+        echo
+        if ask_yn "是否立即使用本机防火墙放行上述所有【必须放行】端口 (${req_rules[*]})? [y/N]" n; then
+            open_ports "${req_rules[@]}"
+        fi
+    fi
 }
 
 # ============================================================================
@@ -2512,12 +2634,13 @@ main_menu() {
         ui_opt 17 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
         ui_opt 18 "卸载 Teleproxy"           "删除容器与配置" "danger"
 
-        ui_grp "日志与退出"
+        ui_grp "诊断、日志与退出"
+        ui_opt 23 "查看需开放的端口与协议"   "列出 TCP/UDP 端口、监听状态与放行汇总"
         ui_opt 19 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
         ui_opt 0  "退出面板"                 "" "muted"
         ui_end
         echo
-        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-22]: ")" choice
+        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-23]: ")" choice
         echo
         case $choice in
             1) install_singbox; pause ;;
@@ -2542,6 +2665,7 @@ main_menu() {
             20) setup_swap; pause ;;
             21) update_self; pause ;;
             22) quick_deploy_all; pause ;;
+            23) show_required_ports; pause ;;
             0) exit 0 ;;
             *) red "无效选择"; sleep 1 ;;
         esac
