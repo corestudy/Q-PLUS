@@ -5,15 +5,17 @@
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
 #   * 一键全套部署: 自动依次执行 sing-box / 系统自动补丁重启 / 软件周更 / AGH / 规则 / Teleproxy / TP自更
-#   * sing-box    : VLESS-Reality / Hysteria2 / TUIC v5 (SagerNet 官方内核, 无 Argo)
+#   * 代理节点    : sing-box (VLESS-Reality / Hysteria2 / TUIC v5, 智能 SNI 测速, 防 BT/SSRF 路由, 本地订阅/二维码)
+#   * 网络加速    : 自适应 BBR 拥塞控制 + QUIC/UDP 缓冲区调优 (消除 Hysteria2/TUIC 丢包限速)
 #   * 系统补丁    : 各发行版原生自动安全更新 (每日北京时间 07:00, 内核更新自动重启) + 漏洞扫描
-#   * 软件自动更新: 每周日北京时间 07:00 (可自定义) 自动更新 sing-box / AGH / Teleproxy (失败回滚)
-#   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353) + adblockdns.txt + anti-AD (支持轻量模式)
+#   * 软件自动更新: 每周日北京时间 07:00 (可自定义) 自动更新 sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
+#   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353, 并行 DoH + 乐观缓存 + 去限速) + adblockdns + anti-AD (支持轻量模式)
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
-#   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS)
-#   * 维护工具    : 需开放端口总览、配置备份/恢复、删备份清缓存、节点凭据重置、自动 Swap、日志查看
+#   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS + 随机填充 + 容器加固)
+#   * 多节点汇总  : 多 VPS 节点变更自动更新并推送 YAML -> 汇总中心 VPS 自动合并去重 + >1k★ GitHub 主流分流规则 + 一键订阅
+#   * 维护与诊断  : 一键健康诊断 (q doctor)、需开放端口总览、配置备份/恢复、删备份清缓存、凭据重置、自动 Swap、日志查看
 #
-# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q status|update|backup|clean|links)
+# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q status|doctor|sync|hub|sub|bbr|ports|update|restart|backup|clean)
 # ============================================================================
 export LANG=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive
@@ -51,6 +53,29 @@ TP_NAME=teleproxy
 TP_IMAGE_DEFAULT=ghcr.io/teleproxy/teleproxy:latest
 
 REALITY_SNI=www.iij.ad.jp
+REALITY_SNI_CANDIDATES=(
+    www.microsoft.com
+    gateway.icloud.com
+    www.apple.com
+    www.iij.ad.jp
+    learn.microsoft.com
+    www.amazon.com
+)
+REALITY_PBK=""
+BLOCK_BT=1
+BLOCK_PRIVATE=1
+CLASH_FILE=$WORK_DIR/clash-meta.yaml
+SUB_FILE=$WORK_DIR/sub.b64
+SYNC_ENV=$WORK_DIR/sync.env
+SYNC_LOG=/var/log/sb-sync.log
+HUB_DIR=/etc/q-plus-hub
+HUB_ENV=$HUB_DIR/hub.env
+HUB_NODES_DIR=$HUB_DIR/nodes
+HUB_MERGED_YAML=$HUB_DIR/merged.yaml
+HUB_SCRIPT=$LIB_DIR/q-plus-hub.py
+HUB_LOG=/var/log/q-plus-hub.log
+NET_SYSCTL_CONF=/etc/sysctl.d/99-q-plus-net.conf
+AGH_WEB_BIND="${AGH_WEB_BIND:-0.0.0.0}"
 
 # AdGuardHome 订阅的去广告规则 (名称|地址)
 AGH_LISTS=(
@@ -254,8 +279,17 @@ ask_yn() { # ask_yn "提示 [Y/n]" 默认(y|n)
 
 pause() { read -rp "按回车返回..." _; }
 
-AGH_TMP=$(mktemp)
-trap 'rm -f "$AGH_TMP"' EXIT
+AGH_TMP=""
+cleanup_on_exit() {
+    [ -n "${AGH_TMP:-}" ] && rm -f "$AGH_TMP" 2>/dev/null || true
+}
+trap cleanup_on_exit EXIT
+
+ensure_agh_tmp() {
+    if [ -z "${AGH_TMP:-}" ] || [ ! -f "$AGH_TMP" ]; then
+        AGH_TMP=$(mktemp)
+    fi
+}
 
 # ----------------------------- 通用工具函数 ---------------------------------
 get_hostname() {
@@ -422,6 +456,11 @@ pkg_install() {
                     apk)     mapped+=(bind-tools) ;;
                     pacman)  mapped+=(bind) ;;
                 esac ;;
+            python3)
+                case $PKG_MGR in
+                    pacman)  mapped+=(python) ;;
+                    *)       mapped+=(python3) ;;
+                esac ;;
             *) mapped+=("$p") ;;
         esac
     done
@@ -495,10 +534,17 @@ kv_set() { # kv_set FILE KEY VALUE [MODE]
     local f=$1 k=$2 v=$3 m=${4:-} tmp
     mkdir -p "$(dirname "$f")"
     tmp=$(mktemp)
+    if [ -z "$m" ] && [ -f "$f" ]; then
+        chmod --reference="$f" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    fi
     [ -f "$f" ] && grep -v "^${k}=" "$f" >"$tmp" 2>/dev/null || true
     printf '%s=%s\n' "$k" "$v" >>"$tmp"
     mv -f "$tmp" "$f"
-    [ -n "$m" ] && chmod "$m" "$f"
+    if [ -n "$m" ]; then
+        chmod "$m" "$f"
+    elif [ ! -e "$f" ]; then
+        chmod 644 "$f" 2>/dev/null || true
+    fi
 }
 
 set_state()   { kv_set "$STATE" "$1" "$2"; }
@@ -758,21 +804,33 @@ esac
 cur_ver() { "$SB_BIN" version 2>/dev/null | awk 'NR==1{print $3}'; }
 
 update_core() { # install | update
-    local mode=${1:-update} json ver url cur tmp new digest actual
+    local mode=${1:-update} json="" ver="" url="" cur tmp new digest="" actual redir
     # 上次升级已验证服务运行正常, 清理旧内核备份 (约 80MB), 节省小硬盘空间
     [ "$mode" = update ] && svc_active sing-box && rm -f "$SB_BIN.bak"
     if [ "$mode" = update ] && [ ! -x "$SB_BIN" ]; then
         log "sing-box 未安装, 跳过"; return 0
     fi
-    json=$(curl -fsSL "${CURL_RETRY[@]}" -m 30 -H 'Accept: application/vnd.github+json' \
-        https://api.github.com/repos/SagerNet/sing-box/releases/latest) \
-        || { log "无法获取 sing-box 最新版本信息"; return 1; }
-    ver=$(jq -r '.tag_name // empty' <<<"$json"); ver=${ver#v}
-    url=$(jq -r --arg s "linux-${ARCH}.tar.gz" \
-        '[.assets[].browser_download_url | select(endswith($s))][0] // empty' <<<"$json")
-    if [ -z "$ver" ] || [ -z "$url" ]; then log "解析 sing-box 版本信息失败"; return 1; fi
-    digest=$(jq -r --arg s "linux-${ARCH}.tar.gz" \
-        '[.assets[] | select(.browser_download_url | endswith($s)) | .digest][0] // empty' <<<"$json")
+    if json=$(curl -fsSL "${CURL_RETRY[@]}" -m 30 -H 'Accept: application/vnd.github+json' \
+        https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null); then
+        ver=$(jq -r '.tag_name // empty' <<<"$json"); ver=${ver#v}
+        url=$(jq -r --arg s "linux-${ARCH}.tar.gz" \
+            '[.assets[].browser_download_url | select(endswith($s))][0] // empty' <<<"$json")
+        digest=$(jq -r --arg s "linux-${ARCH}.tar.gz" \
+            '[.assets[] | select(.browser_download_url | endswith($s)) | .digest][0] // empty' <<<"$json")
+    fi
+    # GitHub API 限流 (403, 60次/小时) 时自动回退到 Releases 302 重定向解析版本号
+    if [ -z "$ver" ] || [ -z "$url" ]; then
+        log "GitHub API 获取失败或受限, 回退至 Releases 重定向解析 ..."
+        redir=$(curl -fsSLI -m 20 -o /dev/null -w '%{url_effective}' \
+            https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null || true)
+        ver=${redir##*/}
+        ver=${ver#v}
+        if [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-${ARCH}.tar.gz"
+        else
+            log "无法获取 sing-box 最新版本信息"; return 1
+        fi
+    fi
 
     if [ "$mode" = update ]; then
         cur=$(cur_ver)
@@ -854,7 +912,7 @@ update_teleproxy() {
     if [ ! -f "$TP_ENV" ] || ! command -v docker >/dev/null 2>&1; then
         log "Teleproxy (Docker) 未安装, 跳过"; return 0
     fi
-    local TP_IMAGE="" TP_PORT="" TP_STATS_PORT="" TP_SECRET="" TP_EE_DOMAIN="" TP_EXT_IP=""
+    local TP_IMAGE="" TP_PORT="" TP_STATS_PORT="" TP_SECRET="" TP_EE_DOMAIN="" TP_EXT_IP="" TP_RANDOM_PADDING="true"
     # shellcheck disable=SC1090
     . "$TP_ENV"
     [ -n "$TP_IMAGE" ] || TP_IMAGE=ghcr.io/teleproxy/teleproxy:latest
@@ -879,6 +937,8 @@ update_teleproxy() {
     local args=(
         -d --name "$TP_NAME"
         --restart unless-stopped
+        --security-opt no-new-privileges:true
+        --pids-limit 128
         --log-opt max-size=5m --log-opt max-file=2
         -p "${TP_PORT}:443"
         -p "127.0.0.1:${TP_STATS_PORT}:8888"
@@ -887,6 +947,7 @@ update_teleproxy() {
         -e "EXTERNAL_PORT=${TP_PORT}"
         -e "STATS_PORT=8888"
         -e "DIRECT_MODE=true"
+        -e "RANDOM_PADDING=${TP_RANDOM_PADDING:-true}"
         -e "WORKERS=1"
         -e "SECRET=${TP_SECRET}"
     )
@@ -986,6 +1047,9 @@ case "${1:-all}" in
         if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update; else log "sing-box 已设为仅手动更新, 跳过 (菜单 12 可手动更新)"; fi
         if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 13 可手动更新)"; fi
         if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 21 可手动更新)"; fi
+        if [ -f "$WORK_DIR/sync.env" ] && [ -x /usr/local/bin/q-plus.sh ]; then
+            /usr/local/bin/q-plus.sh push >/dev/null 2>&1 && log "已检查并同步节点 YAML 至汇总中心" || log "同步节点 YAML 至汇总中心失败 (下次重试)"
+        fi
         scan_vuln
         ;;
     *) echo "usage: $0 {core-install|core|agh|teleproxy|scan|all}"; exit 2 ;;
@@ -1214,6 +1278,215 @@ apply_dns() { # agh | system
     fi
 }
 
+# 探测目标域名是否支持 TLS 1.3 (Reality 要求) 并返回握手延迟(ms)
+probe_reality_sni() { # probe_reality_sni DOMAIN -> 输出延迟(ms), 失败返回 1
+    local host=$1 out t_sec
+    if command -v openssl >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            out=$(echo | timeout 4 openssl s_client -connect "${host}:443" -servername "$host" -tls1_3 2>/dev/null || true)
+        else
+            out=$(echo | openssl s_client -connect "${host}:443" -servername "$host" -tls1_3 2>/dev/null || true)
+        fi
+        grep -q 'TLSv1\.3' <<<"$out" || return 1
+    fi
+    t_sec=$(curl -fsS --tlsv1.3 -o /dev/null --connect-timeout 3 -m 4 -w '%{time_connect}' "https://${host}" 2>/dev/null || true)
+    if [ -n "$t_sec" ]; then
+        awk -v t="$t_sec" 'BEGIN{printf "%d\n", t * 1000}'
+    else
+        echo 999
+    fi
+    return 0
+}
+
+select_best_sni() { # select_best_sni [auto] -> 写入 REALITY_SNI
+    local mode=${1:-interactive} d ms best="" best_ms=999999 idx=1 inp
+    local ok_domains=() ok_ms=()
+    purple "正在测速并验证 TLS 1.3 Reality 伪装域名 ..."
+    for d in "${REALITY_SNI_CANDIDATES[@]}"; do
+        if ms=$(probe_reality_sni "$d"); then
+            ok_domains+=("$d"); ok_ms+=("$ms")
+            if [ "$ms" -lt "$best_ms" ]; then best=$d; best_ms=$ms; fi
+            [ "$mode" != auto ] && printf "  %d. %-24s ${C_GREEN}TLS 1.3 可用${C_RST} (${ms}ms)\n" "$idx" "$d"
+            idx=$((idx + 1))
+        fi
+    done
+    [ -z "$best" ] && best=www.iij.ad.jp
+    if [ "$mode" = auto ]; then
+        REALITY_SNI=$best
+        green "已自动选定最低延迟 Reality SNI: ${REALITY_SNI} (${best_ms}ms)"
+        return 0
+    fi
+    echo
+    read -rp "选择编号 (回车默认最优: ${best}) 或直接输入自定义 TLS 1.3 域名: " inp
+    if [ -z "$inp" ]; then
+        REALITY_SNI=$best
+    elif [[ $inp =~ ^[0-9]+$ ]] && [ "$inp" -ge 1 ] && [ "$inp" -le "${#ok_domains[@]}" ]; then
+        REALITY_SNI=${ok_domains[$((inp - 1))]}
+    elif [[ $inp =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+        if probe_reality_sni "$inp" >/dev/null 2>&1; then
+            REALITY_SNI=$inp
+        else
+            yellow "警告: $inp 未通过 TLS 1.3 探测, 仍按输入使用"
+            REALITY_SNI=$inp
+        fi
+    else
+        yellow "输入无效, 使用最优域名: $best"
+        REALITY_SNI=$best
+    fi
+    green "当前选定 Reality SNI: $REALITY_SNI"
+}
+
+write_route_config() {
+    load_state
+    local rules=() rule_json=""
+    if [ "${BLOCK_BT:-1}" = 1 ] || [ "${BLOCK_PRIVATE:-1}" = 1 ]; then
+        rules+=('      { "action": "sniff" }')
+    fi
+    if [ "${BLOCK_BT:-1}" = 1 ]; then
+        rules+=('      { "protocol": ["bittorrent"], "action": "reject" }')
+    fi
+    if [ "${BLOCK_PRIVATE:-1}" = 1 ]; then
+        rules+=('      { "ip_is_private": true, "action": "reject" }')
+    fi
+    if [ "${#rules[@]}" -gt 0 ]; then
+        local IFS=$'\n' i
+        for ((i = 0; i < ${#rules[@]}; i++)); do
+            if [ "$i" -lt $(( ${#rules[@]} - 1 )) ]; then
+                rule_json+="${rules[$i]},"$'\n'
+            else
+                rule_json+="${rules[$i]}"$'\n'
+            fi
+        done
+        cat >"$CONF_DIR/route.json" <<EOF
+{
+  "route": {
+    "rules": [
+${rule_json}    ],
+    "default_domain_resolver": "resolver",
+    "final": "direct"
+  }
+}
+EOF
+    else
+        cat >"$CONF_DIR/route.json" <<'EOF'
+{
+  "route": {
+    "default_domain_resolver": "resolver",
+    "final": "direct"
+  }
+}
+EOF
+    fi
+}
+
+# 根据当前 inbounds.json 生成节点链接 (url.txt)、Base64 订阅 (sub.b64) 与 Mihomo/Clash YAML (clash-meta.yaml)
+build_node_artifacts() { # build_node_artifacts [--no-push]
+    local opt=${1:-}
+    local f=$CONF_DIR/inbounds.json
+    [ -f "$f" ] || return 1
+    load_state
+    local ip ip_bare name fp pbk
+    local v_uuid v_port v_sni v_sid h_pass h_port t_uuid t_pass t_port
+    ip=$(get_ip)
+    if [ -z "$ip" ]; then ip='<服务器IP>'; fi
+    ip_bare=${ip#[}; ip_bare=${ip_bare%]}
+    name=$(get_hostname)
+    if [ -f "$SYNC_ENV" ]; then
+        local sync_node=""
+        sync_node=$(awk -F= '/^NODE_NAME=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        [ -n "$sync_node" ] && name=$sync_node
+    fi
+
+    v_uuid=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .users[0].uuid // empty' "$f")
+    v_port=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .listen_port // empty' "$f")
+    v_sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name // empty' "$f")
+    v_sid=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.short_id[0] // empty' "$f")
+    h_pass=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .users[0].password // empty' "$f")
+    h_port=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .listen_port // empty' "$f")
+    t_uuid=$(jq -r '.inbounds[] | select(.tag=="tuic") | .users[0].uuid // empty' "$f")
+    t_pass=$(jq -r '.inbounds[] | select(.tag=="tuic") | .users[0].password // empty' "$f")
+    t_port=$(jq -r '.inbounds[] | select(.tag=="tuic") | .listen_port // empty' "$f")
+
+    pbk=${REALITY_PBK:-}
+    if [ -z "$pbk" ] && [ -f "$URL_FILE" ]; then
+        pbk=$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)
+        [ -n "$pbk" ] && set_state REALITY_PBK "$pbk"
+    fi
+    fp=$(openssl x509 -noout -fingerprint -sha256 -in "$WORK_DIR/cert.pem" 2>/dev/null | cut -d= -f2 | sed 's/:/%3A/g')
+
+    local uri_vless uri_hy2 uri_tuic
+    uri_vless="vless://${v_uuid}@${ip}:${v_port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${v_sni}&fp=chrome&pbk=${pbk}&sid=${v_sid}&type=tcp&headerType=none#${name}-reality"
+    uri_hy2="hysteria2://${h_pass}@${ip}:${h_port}/?sni=www.bing.com&insecure=1&pinSHA256=${fp}&alpn=h3#${name}-hy2"
+    uri_tuic="tuic://${t_uuid}:${t_pass}@${ip}:${t_port}?sni=www.bing.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#${name}-tuic"
+
+    umask 077
+    cat >"$URL_FILE" <<EOF
+${uri_vless}
+
+${uri_hy2}
+
+${uri_tuic}
+EOF
+    if command -v base64 >/dev/null 2>&1; then
+        printf '%s\n%s\n%s\n' "$uri_vless" "$uri_hy2" "$uri_tuic" | base64 | tr -d '\r\n' >"$SUB_FILE"
+        printf '\n' >>"$SUB_FILE"
+    fi
+    cat >"$CLASH_FILE" <<EOF
+# Q-PLUS 本地生成的 Mihomo / Clash Meta 节点配置 (纯本地生成, 无第三方转换隐私风险)
+proxies:
+  - name: "${name}-reality"
+    type: vless
+    server: "${ip_bare}"
+    port: ${v_port}
+    uuid: "${v_uuid}"
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: "${v_sni}"
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "${pbk}"
+      short-id: "${v_sid}"
+
+  - name: "${name}-hy2"
+    type: hysteria2
+    server: "${ip_bare}"
+    port: ${h_port}
+    password: "${h_pass}"
+    sni: "www.bing.com"
+    alpn:
+      - h3
+    skip-cert-verify: true
+
+  - name: "${name}-tuic"
+    type: tuic
+    server: "${ip_bare}"
+    port: ${t_port}
+    uuid: "${t_uuid}"
+    password: "${t_pass}"
+    sni: "www.bing.com"
+    alpn:
+      - h3
+    congestion-controller: bbr
+    udp-relay-mode: native
+    skip-cert-verify: true
+EOF
+    umask 022
+    if [ "$opt" != "--no-push" ]; then
+        if [ -f "$SYNC_ENV" ]; then
+            local auto_p=""
+            auto_p=$(awk -F= '/^HUB_AUTO_PUSH=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+            if [ "${auto_p:-1}" = 1 ]; then
+                push_node_yaml auto || true
+            fi
+        fi
+        if [ -f "$HUB_ENV" ]; then
+            hub_merge_now quiet || true
+        fi
+    fi
+}
+
 gen_config() {
     mkdir -p "$SB_LOG_DIR"
     cat >"$CONF_DIR/log.json" <<EOF
@@ -1255,7 +1528,7 @@ EOF
       "listen": "::",
       "listen_port": $hy2_port,
       "users": [
-        { "password": "$uuid" }
+        { "password": "${hy2_pass}" }
       ],
       "ignore_client_bandwidth": false,
       "masquerade": "https://bing.com",
@@ -1274,7 +1547,7 @@ EOF
       "listen": "::",
       "listen_port": $tuic_port,
       "users": [
-        { "uuid": "$uuid", "password": "$uuid" }
+        { "uuid": "$uuid", "password": "${tuic_pass}" }
       ],
       "congestion_control": "bbr",
       "tls": {
@@ -1296,15 +1569,7 @@ EOF
 }
 EOF
 
-    cat >"$CONF_DIR/route.json" <<EOF
-{
-  "route": {
-    "default_domain_resolver": "resolver",
-    "final": "direct"
-  }
-}
-EOF
-
+    write_route_config
     write_dns_tpl
     cp -f "$TPL_DIR/system.json" "$CONF_DIR/dns.json"
     echo system >"$WORK_DIR/dns.active"
@@ -1323,6 +1588,8 @@ User=root
 WorkingDirectory=$WORK_DIR
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
 ExecStartPre=$SB_BIN check -C $CONF_DIR
 ExecStart=$SB_BIN run -C $CONF_DIR
 ExecReload=/bin/kill -HUP \$MAINPID
@@ -1386,32 +1653,43 @@ install_singbox() { # install_singbox [auto]
     purple "下载 sing-box 官方内核 ..."
     bash "$LIB_DIR/autoupdate.sh" core-install || { red "sing-box 内核下载失败"; return 1; }
 
-    local ip uuid keys private_key public_key short_id fp name
+    local ip uuid hy2_pass tuic_pass keys private_key public_key short_id
     local vless_port hy2_port tuic_port
     ip=$(get_ip)
     if [ -z "$ip" ]; then yellow "无法获取公网 IP, 链接中使用占位符 <服务器IP>"; ip='<服务器IP>'; fi
     if [[ $ip == \[* ]]; then set_state DNS_STRATEGY prefer_ipv6; else set_state DNS_STRATEGY prefer_ipv4; fi
+
+    select_best_sni "$mode"
+    set_state REALITY_SNI "$REALITY_SNI"
+    set_state BLOCK_BT "${BLOCK_BT:-1}"
+    set_state BLOCK_PRIVATE "${BLOCK_PRIVATE:-1}"
 
     pick_port vless_port tcp
     pick_port hy2_port udp
     pick_port tuic_port udp
 
     uuid=$("$SB_BIN" generate uuid)
+    hy2_pass=$(rand_alnum 24)
+    tuic_pass=$(rand_alnum 24)
     keys=$("$SB_BIN" generate reality-keypair)
     private_key=$(awk '/PrivateKey:/ {print $2}' <<<"$keys")
     public_key=$(awk '/PublicKey:/ {print $2}' <<<"$keys")
     [ -n "$private_key" ] && [ -n "$public_key" ] || { red "生成 Reality 密钥失败"; return 1; }
+    set_state REALITY_PBK "$public_key"
     short_id=$(openssl rand -hex 4 2>/dev/null)
     [ -n "$short_id" ] || short_id=$(rand_hex16 | cut -c1-8)
 
     openssl ecparam -genkey -name prime256v1 -out "$WORK_DIR/private.key" 2>/dev/null
-    openssl req -new -x509 -days 3650 -key "$WORK_DIR/private.key" -out "$WORK_DIR/cert.pem" -subj "/CN=www.bing.com" 2>/dev/null
+    openssl req -new -x509 -days 3650 -key "$WORK_DIR/private.key" -out "$WORK_DIR/cert.pem" \
+        -subj "/CN=www.bing.com" -addext "subjectAltName=DNS:www.bing.com" 2>/dev/null \
+        || openssl req -new -x509 -days 3650 -key "$WORK_DIR/private.key" -out "$WORK_DIR/cert.pem" \
+        -subj "/CN=www.bing.com" 2>/dev/null
     chmod 600 "$WORK_DIR/private.key"
-    fp=$(openssl x509 -noout -fingerprint -sha256 -in "$WORK_DIR/cert.pem" | cut -d= -f2 | sed 's/:/%3A/g')
 
     load_state
     gen_config
     write_service
+    optimize_network auto || true
     open_ports "$vless_port/tcp" "$hy2_port/udp" "$tuic_port/udp"
 
     svc_enable_now sing-box
@@ -1423,17 +1701,8 @@ install_singbox() { # install_singbox [auto]
         return 1
     fi
 
-    name=$(get_hostname)
-    umask 077
-    cat >"$URL_FILE" <<EOF
-vless://${uuid}@${ip}:${vless_port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=firefox&pbk=${public_key}&sid=${short_id}&type=tcp&headerType=none#${name}-reality
-
-hysteria2://${uuid}@${ip}:${hy2_port}/?sni=www.bing.com&insecure=1&pinSHA256=${fp}&alpn=h3&obfs=none#${name}-hy2
-
-tuic://${uuid}:${uuid}@${ip}:${tuic_port}?sni=www.bing.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#${name}-tuic
-EOF
-    umask 022
-    green "sing-box 安装完成, 节点链接 (已保存到 $URL_FILE):"
+    build_node_artifacts
+    green "sing-box 安装完成, 节点链接 (已保存到 $URL_FILE, 订阅: $SUB_FILE, Mihomo: $CLASH_FILE):"
     echo
     cat "$URL_FILE"
     echo
@@ -1454,7 +1723,113 @@ EOF
 }
 
 show_nodes() {
+    if [ ! -f "$URL_FILE" ] && [ -f "$CONF_DIR/inbounds.json" ]; then
+        build_node_artifacts || true
+    fi
     if [ -f "$URL_FILE" ]; then cat "$URL_FILE"; else yellow "未找到节点信息, 请先安装"; fi
+}
+
+export_subscription() { # export_subscription [b64|all]
+    local fmt=${1:-interactive}
+    [ -x "$SB_BIN" ] && [ -f "$CONF_DIR/inbounds.json" ] || { red "请先安装 sing-box"; return 1; }
+    build_node_artifacts || { red "生成本地订阅失败"; return 1; }
+    if [ "$fmt" = b64 ]; then
+        cat "$SUB_FILE"
+        return 0
+    fi
+    ui_banner "本地订阅与多客户端导出" "纯本地生成 · 零第三方转换泄露"
+    echo
+    green "=== 1. 通用节点链接 ($URL_FILE) ==="
+    cat "$URL_FILE"
+    echo
+    if [ -s "$SUB_FILE" ]; then
+        green "=== 2. Base64 聚合订阅 (可直接粘贴至 v2rayN / Shadowrocket / Karing) ==="
+        cat "$SUB_FILE"
+        echo
+    fi
+    green "=== 3. Mihomo / Clash Meta 本地配置 ==="
+    echo "  已生成: $CLASH_FILE"
+    echo
+    if [ "$fmt" != all ] && ask_yn "是否在终端显示节点二维码 (需 qrencode)? [y/N]" n; then
+        if ! command -v qrencode >/dev/null 2>&1; then
+            pkg_install qrencode || { yellow "未能安装 qrencode, 跳过二维码显示"; return 0; }
+        fi
+        local line label
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            label=${line##*#}
+            echo
+            skyblue "--- ${label} ---"
+            qrencode -t ANSIUTF8 -m 1 "$line" 2>/dev/null || qrencode -t UTF8 "$line" 2>/dev/null || true
+        done <"$URL_FILE"
+    fi
+}
+
+change_reality_sni() {
+    local f=$CONF_DIR/inbounds.json cur_sni tmp
+    [ -x "$SB_BIN" ] && [ -f "$f" ] || { red "请先安装 sing-box"; return 1; }
+    cur_sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name // empty' "$f")
+    echo "当前 Reality 伪装域名: ${cur_sni:-未知}"
+    select_best_sni interactive
+    [ "$REALITY_SNI" = "$cur_sni" ] && { yellow "伪装域名未变化"; return 0; }
+    cp -f "$f" "$f.bak"
+    tmp=$(mktemp)
+    if ! jq --arg sni "$REALITY_SNI" '
+        (.inbounds[] | select(.tag=="vless-reality")) |= (
+            .tls.server_name = $sni | .tls.reality.handshake.server = $sni
+        )' "$f" >"$tmp"; then
+        rm -f "$tmp"; red "修改 Reality SNI 失败"; return 1
+    fi
+    cp -f "$tmp" "$f"; rm -f "$tmp"
+    if ! "$SB_BIN" check -C "$CONF_DIR"; then
+        cp -f "$f.bak" "$f"; red "配置校验失败, 已还原"; return 1
+    fi
+    svc_restart sing-box; sleep 2
+    if ! svc_is_active sing-box; then
+        cp -f "$f.bak" "$f"; svc_restart sing-box
+        red "sing-box 启动失败, 已回滚"; return 1
+    fi
+    rm -f "$f.bak"
+    set_state REALITY_SNI "$REALITY_SNI"
+    build_node_artifacts
+    green "Reality 伪装域名已更新为: $REALITY_SNI (节点链接与订阅已同步更新)"
+    echo
+    cat "$URL_FILE"
+}
+
+manage_route_rules() {
+    [ -x "$SB_BIN" ] && [ -d "$CONF_DIR" ] || { red "请先安装 sing-box"; return 1; }
+    load_state
+    local c
+    ui_banner "sing-box 安全分流策略" "1.11+/1.12+ 原生 Rule Actions"
+    printf "  当前策略: 拦截 BitTorrent (防 DMCA 封机) = %s  │  拦截私网/元数据 IP (防 SSRF) = %s\n" \
+        "$([ "${BLOCK_BT:-1}" = 1 ] && echo "${C_GREEN}开启${C_RST}" || echo "${C_YELLOW}关闭${C_RST}")" \
+        "$([ "${BLOCK_PRIVATE:-1}" = 1 ] && echo "${C_GREEN}开启${C_RST}" || echo "${C_YELLOW}关闭${C_RST}")"
+    ui_hr light
+    ui_row1 1 "切换 BitTorrent 拦截" "避免 BT 下载触发云厂商 DMCA 投诉封禁 VPS" "" 22
+    ui_row1 2 "切换私网/元数据拦截"  "禁止代理访问 127.0.0.1 / 169.254.169.254 等内网地址" "" 22
+    ui_row1 3 "恢复推荐默认 (全开)"  "同时开启 BT 拦截与私网 SSRF 拦截" "accent" 22
+    ui_row1 0 "返回主菜单" "" "muted"
+    ui_hr light
+    read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-3]: ")" c
+    case $c in
+        1) BLOCK_BT=$([ "${BLOCK_BT:-1}" = 1 ] && echo 0 || echo 1) ;;
+        2) BLOCK_PRIVATE=$([ "${BLOCK_PRIVATE:-1}" = 1 ] && echo 0 || echo 1) ;;
+        3) BLOCK_BT=1; BLOCK_PRIVATE=1 ;;
+        *) return 0 ;;
+    esac
+    cp -f "$CONF_DIR/route.json" "$CONF_DIR/route.json.bak" 2>/dev/null || true
+    set_state BLOCK_BT "$BLOCK_BT"
+    set_state BLOCK_PRIVATE "$BLOCK_PRIVATE"
+    write_route_config
+    if "$SB_BIN" check -C "$CONF_DIR"; then
+        svc_restart sing-box
+        rm -f "$CONF_DIR/route.json.bak"
+        green "路由安全策略已生效: BT拦截=$([ "$BLOCK_BT" = 1 ] && echo 开启 || echo 关闭), 私网拦截=$([ "$BLOCK_PRIVATE" = 1 ] && echo 开启 || echo 关闭)"
+    else
+        [ -f "$CONF_DIR/route.json.bak" ] && mv -f "$CONF_DIR/route.json.bak" "$CONF_DIR/route.json"
+        red "配置校验失败, 已自动回滚 (请确认 sing-box 版本 >= 1.11)"
+    fi
 }
 
 uninstall_singbox() {
@@ -1739,6 +2114,7 @@ remove_swap() {
     if [ -f /etc/fstab ]; then
         local tmp; tmp=$(mktemp)
         grep -v '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab >"$tmp" 2>/dev/null || true
+        chmod 644 "$tmp"
         mv -f "$tmp" /etc/fstab
     fi
     green "已关闭并删除 /swapfile (当前 Swap: $(get_swap_mb) MiB)"
@@ -1822,6 +2198,7 @@ setup_swap() { # setup_swap [auto]
         local tmp; tmp=$(mktemp)
         grep -v '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab >"$tmp" 2>/dev/null || true
         echo '/swapfile none swap sw 0 0' >>"$tmp"
+        chmod 644 "$tmp"
         mv -f "$tmp" /etc/fstab
     fi
     if [ -d /etc/sysctl.d ]; then
@@ -1831,6 +2208,79 @@ setup_swap() { # setup_swap [auto]
 
     green "Swap 创建并启用成功 (当前总 Swap: $(get_swap_mb) MiB, swappiness=20, 已写入 /etc/fstab 开机自启)"
     [ -f /proc/swaps ] && cat /proc/swaps | sed 's/^/  /'
+}
+
+# ============================================================================
+# 内核网络调优: TCP BBR + QUIC/UDP 缓冲区自适应优化 (参考 SagerNet / Hysteria / Linux-NetSpeed)
+# ============================================================================
+get_bbr_status() {
+    local cc qdisc rmem
+    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
+    qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo "?")
+    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    echo "${cc}/${qdisc}/$((rmem / 1048576))MB"
+}
+
+# shellcheck disable=SC2120
+optimize_network() { # optimize_network [auto]
+    local mode=${1:-interactive} mem_mb buf_max tcp_max backlog cur_cc avail_cc bbr_ok=0
+    if [ ! -w /proc/sys/net/core/rmem_max ] && [ ! -w /proc/sys/net/ipv4/tcp_congestion_control ]; then
+        yellow "当前环境 (/proc/sys 只读, 常见于 OpenVZ / 非特权 LXC 容器) 不支持修改内核网络参数, 跳过 BBR/UDP 调优。"
+        return 0
+    fi
+
+    mem_mb=$(get_mem_mb)
+    # 按物理内存自适应设置 QUIC/UDP 缓冲区, 防止 Hysteria2/TUIC 丢包同时避免小内存 VPS OOM
+    if [ "$mem_mb" -le 1024 ]; then
+        buf_max=16777216; tcp_max=16777216; backlog=8192
+    elif [ "$mem_mb" -le 2048 ]; then
+        buf_max=26214400; tcp_max=26214400; backlog=16384
+    else
+        buf_max=67108864; tcp_max=33554432; backlog=25000
+    fi
+
+    # 尝试加载 BBR 内核模块
+    command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr 2>/dev/null || true
+    avail_cc=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
+    if [[ " $avail_cc " == *" bbr "* ]]; then
+        bbr_ok=1
+    fi
+
+    mkdir -p /etc/sysctl.d
+    {
+        echo "# Generated by Q-PLUS: TCP BBR + QUIC/UDP buffer tuning (RAM=${mem_mb}MiB)"
+        if [ "$bbr_ok" -eq 1 ]; then
+            echo "net.core.default_qdisc = fq"
+            echo "net.ipv4.tcp_congestion_control = bbr"
+        fi
+        echo "net.core.rmem_max = ${buf_max}"
+        echo "net.core.wmem_max = ${buf_max}"
+        echo "net.core.rmem_default = 1048576"
+        echo "net.core.wmem_default = 1048576"
+        echo "net.ipv4.tcp_rmem = 4096 87380 ${tcp_max}"
+        echo "net.ipv4.tcp_wmem = 4096 65536 ${tcp_max}"
+        echo "net.core.netdev_max_backlog = ${backlog}"
+        echo "net.ipv4.tcp_fastopen = 3"
+        echo "net.ipv4.tcp_slow_start_after_idle = 0"
+        echo "net.ipv4.tcp_mtu_probing = 1"
+    } >"$NET_SYSCTL_CONF"
+    chmod 644 "$NET_SYSCTL_CONF"
+
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -p "$NET_SYSCTL_CONF" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+    fi
+
+    cur_cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
+    local cur_qdisc cur_rmem
+    cur_qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo "?")
+    cur_rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+
+    if [ "$cur_cc" = bbr ]; then
+        green "内核网络调优完成: BBR=${cur_cc} (${cur_qdisc}) | UDP 缓冲区=$((cur_rmem / 1048576)) MiB (配置: $NET_SYSCTL_CONF)"
+    else
+        yellow "已优化 UDP/TCP 缓冲区 ($((cur_rmem / 1048576)) MiB), 但当前内核未启用 BBR (拥塞控制: ${cur_cc}, 内核: $(uname -r))"
+    fi
+    return 0
 }
 
 # ============================================================================
@@ -2092,6 +2542,7 @@ agh_curlrc_path() {
 
 agh_call() { # agh_call METHOD PATH [JSON]  -> AGH_CODE / AGH_BODY
     local m=$1 p=$2 d=${3:-} rc
+    ensure_agh_tmp
     rc=$(agh_curlrc_path)
     if [ -n "$d" ]; then
         AGH_CODE=$(curl -sS -K "$rc" -m 120 -o "$AGH_TMP" -w '%{http_code}' -X "$m" \
@@ -2131,9 +2582,40 @@ agh_allowlist() {
     [ "$AGH_CODE" = 200 ]
 }
 
-# 缩短查询日志与统计保留期 (默认 90 天, 小机器磁盘写入/占用偏大)
+# 调优 AdGuardHome: 并行加密 DoH 上游 + 乐观缓存 + 关闭本地限速(防单机 127.0.0.1 触发 20qps 限流) + 24h 日志保留
 agh_tune() {
-    local body
+    local body mem_mb cache_bytes dns_payload
+    mem_mb=$(get_mem_mb)
+    if [ "$mem_mb" -le 1024 ]; then cache_bytes=4194304; else cache_bytes=16777216; fi
+
+    dns_payload=$(jq -nc --argjson cs "$cache_bytes" '{
+        upstream_dns: [
+            "https://cloudflare-dns.com/dns-query",
+            "https://dns.google/dns-query"
+        ],
+        bootstrap_dns: [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888"
+        ],
+        fallback_dns: [
+            "1.1.1.1",
+            "8.8.8.8"
+        ],
+        upstream_mode: "parallel",
+        ratelimit: 0,
+        refuse_any: true,
+        cache_size: $cs,
+        cache_optimistic: true
+    }')
+    agh_call POST /dns_config "$dns_payload"
+    if [ "$AGH_CODE" = 200 ]; then
+        green "AdGuardHome DNS 性能与安全已调优: 并行 DoH + 乐观缓存 ($((cache_bytes / 1048576))MB) + ratelimit=0 (仅本地 127.0.0.1)"
+    else
+        yellow "AdGuardHome DNS 调优失败 (HTTP $AGH_CODE, 不影响基础解析)"
+    fi
+
     agh_call GET /querylog/config
     if [ "$AGH_CODE" = 200 ]; then
         body=$(jq -c '.interval = 86400000' <<<"$AGH_BODY")
@@ -2166,11 +2648,17 @@ agh_rules_menu() {
     agh_subscribe
 }
 
-# 下载 AdGuardHome 官方安装/卸载脚本: 优先固定到最新发行版 tag, 失败再回退 master
+# 下载 AdGuardHome 官方安装/卸载脚本: 优先固定到最新发行版 tag (支持 API 限流重定向回退), 失败再回退 master
 agh_fetch_installer() { # agh_fetch_installer OUTFILE
-    local out=$1 tag
+    local out=$1 tag redir
     tag=$(curl -fsS -m 15 -H 'Accept: application/vnd.github+json' \
-        https://api.github.com/repos/AdguardTeam/AdGuardHome/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null)
+        https://api.github.com/repos/AdguardTeam/AdGuardHome/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)
+    if [ -z "$tag" ]; then
+        redir=$(curl -fsSLI -m 15 -o /dev/null -w '%{url_effective}' \
+            https://github.com/AdguardTeam/AdGuardHome/releases/latest 2>/dev/null || true)
+        tag=${redir##*/}
+        [[ $tag =~ ^v[0-9] ]] || tag=""
+    fi
     if [ -n "$tag" ] && curl -fsSL -m 30 -o "$out" \
         "https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/${tag}/scripts/install.sh" && [ -s "$out" ]; then
         return 0
@@ -2270,7 +2758,11 @@ setup_agh() { # setup_agh [auto]
             if port_in_use "$AGH_DNS_PORT" "$i"; then red "$i/$AGH_DNS_PORT 已被占用 (可能是 avahi/mDNS), 请先处理"; return 1; fi
         done
         if port_in_use "$AGH_WEB_PORT" tcp; then red "tcp/$AGH_WEB_PORT 已被占用, 请先处理"; return 1; fi
+        if [ "$AGH_WEB_PORT" != "3000" ] && port_in_use 3000 tcp; then
+            red "tcp/3000 已被占用 (AdGuardHome 安装向导初始化需临时使用 3000), 请先处理"; return 1
+        fi
 
+        local web_bind=${AGH_WEB_BIND:-0.0.0.0}
         if [ "$mode" = auto ]; then
             u="admin"
             pw=$(rand_alnum 20)
@@ -2280,6 +2772,11 @@ setup_agh() { # setup_agh [auto]
             read -rsp "管理员密码 (8位以上, 留空自动生成): " pw; echo
             [ -z "$pw" ] && pw=$(rand_alnum 20)
             [[ $pw =~ ^[A-Za-z0-9._@#%+=-]{8,64}$ ]] || { red "密码仅允许字母数字及 ._@#%+=- , 8-64 位"; return 1; }
+            if ask_yn "是否仅在本机 127.0.0.1 监听 Web 管理面板 (更安全, 推荐通过 SSH 隧道访问)? [Y/n]" y; then
+                web_bind="127.0.0.1"
+            else
+                web_bind="0.0.0.0"
+            fi
         fi
 
         [ -d "$AGH_DIR" ] && flags="-r"
@@ -2294,8 +2791,9 @@ setup_agh() { # setup_agh [auto]
             curl -fsS -m 3 "http://127.0.0.1:3000/control/install/get_addresses" >/dev/null 2>&1 && break
             sleep 1
         done
-        payload=$(jq -nc --arg u "$u" --arg p "$pw" --argjson wp "$AGH_WEB_PORT" --argjson dp "$AGH_DNS_PORT" \
-            '{web:{ip:"0.0.0.0",port:$wp},dns:{ip:"127.0.0.1",port:$dp},username:$u,password:$p}')
+        ensure_agh_tmp
+        payload=$(jq -nc --arg u "$u" --arg p "$pw" --arg wb "$web_bind" --argjson wp "$AGH_WEB_PORT" --argjson dp "$AGH_DNS_PORT" \
+            '{web:{ip:$wb,port:$wp},dns:{ip:"127.0.0.1",port:$dp},username:$u,password:$p}')
         code=$(curl -sS -m 60 -o "$AGH_TMP" -w '%{http_code}' -H 'Content-Type: application/json' \
             --data-binary @- "http://127.0.0.1:3000/control/install/configure" <<<"$payload") || code=000
         if [ "$code" != 200 ]; then red "AdGuardHome 初始化失败 (HTTP $code): $(cat "$AGH_TMP")"; return 1; fi
@@ -2303,6 +2801,7 @@ setup_agh() { # setup_agh [auto]
         (umask 077; printf 'user = "%s:%s"\n' "$u" "$pw" >"$AGH_CURLRC")
         set_agh_env AGH_WEB_PORT "$AGH_WEB_PORT"
         set_agh_env AGH_DNS_PORT "$AGH_DNS_PORT"
+        set_agh_env AGH_WEB_BIND "$web_bind"
         for i in $(seq 1 30); do
             agh_call GET /status
             [ "$AGH_CODE" = 200 ] && break
@@ -2310,10 +2809,15 @@ setup_agh() { # setup_agh [auto]
         done
         [ "$AGH_CODE" = 200 ] || { red "AdGuardHome 初始化后未能就绪, 请检查 AdGuardHome 服务状态"; return 1; }
         green "AdGuardHome 已初始化。管理员: $u  密码: $pw  (凭据保存在 $AGH_CURLRC, 权限 600)"
-        yellow "网页管理: http://$(get_ip):$AGH_WEB_PORT  (HTTP 明文, 请使用强密码; 打不开请放行 tcp/$AGH_WEB_PORT)"
+        if [ "$web_bind" = "127.0.0.1" ]; then
+            yellow "网页管理 (仅本机监听): ssh -L ${AGH_WEB_PORT}:127.0.0.1:${AGH_WEB_PORT} root@$(get_ip)  然后打开 http://127.0.0.1:${AGH_WEB_PORT}"
+        else
+            yellow "网页管理: http://$(get_ip):$AGH_WEB_PORT  (HTTP 明文, 请使用强密码或改用 SSH 隧道)"
+        fi
     fi
 
-    if ! list_listening "127\.0\.0\.1:$AGH_DNS_PORT\b" | grep -q .; then
+    if ! list_listening "127\.0\.0\.1:$AGH_DNS_PORT\b" | grep -q . \
+        || list_listening "(0\.0\.0\.0|\*|\[::\]|:::):$AGH_DNS_PORT\b" | grep -q .; then
         yellow "AdGuardHome DNS 未只监听 127.0.0.1, 修正 dns.bind_hosts 中 ..."
         local ytmp; ytmp=$(mktemp)
         awk '
@@ -2321,9 +2825,9 @@ setup_agh() { # setup_agh [auto]
             /^[^[:space:]]/ { in_dns=0; in_bind=0 }
             in_dns && /^  bind_hosts:/ { in_bind=1; print; next }
             in_bind && /^  [^[:space:]-]/ { in_bind=0 }
-            in_bind { sub(/- 0\.0\.0\.0/, "- 127.0.0.1") }
+            in_bind { sub(/- (0\.0\.0\.0|::)/, "- 127.0.0.1") }
             { print }
-        ' "$AGH_DIR/AdGuardHome.yaml" >"$ytmp" && mv -f "$ytmp" "$AGH_DIR/AdGuardHome.yaml"
+        ' "$AGH_DIR/AdGuardHome.yaml" >"$ytmp" && chmod 600 "$ytmp" && mv -f "$ytmp" "$AGH_DIR/AdGuardHome.yaml"
         "$AGH_DIR/AdGuardHome" -s restart >/dev/null 2>&1
         sleep 3
     fi
@@ -2332,6 +2836,7 @@ setup_agh() { # setup_agh [auto]
     green "AdGuardHome DNS 正常监听:"
     list_listening "[:.]$AGH_DNS_PORT\b" | sed 's/^/  /'
 
+    agh_tune
     if agh_allowlist; then
         green "已写入白名单 (github/ghcr/各发行版源/cloudflare 等关键域名), 避免规则误杀系统与软件更新"
     else
@@ -2466,6 +2971,8 @@ install_teleproxy() { # install_teleproxy [auto]
     local args=(
         -d --name "$TP_NAME"
         --restart unless-stopped
+        --security-opt no-new-privileges:true
+        --pids-limit 128
         --log-opt max-size=5m --log-opt max-file=2
         -p "${tp_port}:443"
         -p "127.0.0.1:${tp_stats}:8888"
@@ -2474,6 +2981,7 @@ install_teleproxy() { # install_teleproxy [auto]
         -e "EXTERNAL_PORT=${tp_port}"
         -e "STATS_PORT=8888"
         -e "DIRECT_MODE=true"
+        -e "RANDOM_PADDING=true"
         -e "WORKERS=1"
         -e "SECRET=${secret}"
     )
@@ -2497,6 +3005,7 @@ TP_STATS_PORT=$tp_stats
 TP_SECRET=$secret
 TP_EE_DOMAIN=$ee_domain
 TP_EXT_IP=$ext_ipv4
+TP_RANDOM_PADDING=true
 EOF
     umask 022
 
@@ -2664,6 +3173,1202 @@ quick_deploy_all() {
 }
 
 # ============================================================================
+# 多 VPS 节点 YAML 自动同步与统一汇总中心 (Hub & Spoke)
+# 规则源 (GitHub >= 1k Stars):
+#   * 默认 meta-mrs    : MetaCubeX/meta-rules-dat (5.8k+★) 官方 .mrs 二进制规则集
+#   * 可选 loyalsoldier: Loyalsoldier/clash-rules (29.6k+★) + blackmatrix7/ios_rule_script (28.8k+★)
+# ============================================================================
+ensure_hub_script() {
+    mkdir -p "$LIB_DIR"
+    cat >"$HUB_SCRIPT" <<'HUB_PY_EOF'
+#!/usr/bin/env python3
+"""
+Q-PLUS Multi-VPS YAML Hub (Zero external dependencies, Python 3 stdlib only)
+- Subcommand `merge`: collect all node YAMLs -> deduplicate -> build unified Mihomo/Clash Meta YAML
+  with high-star (>1k stars) GitHub routing rule-providers & smart regional proxy groups.
+- Subcommand `serve`: lightweight token-authenticated HTTP push receiver + Mihomo subscription server.
+"""
+import datetime
+import hmac
+import http.server
+import json
+import os
+import re
+import signal
+import socketserver
+import ssl
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from urllib.parse import urlparse
+
+HUB_DIR = Path(os.environ.get("HUB_DIR", "/etc/q-plus-hub"))
+HUB_ENV = HUB_DIR / "hub.env"
+NODES_DIR = HUB_DIR / "nodes"
+MERGED_YAML = HUB_DIR / "merged.yaml"
+LOCAL_CLASH_FILE = Path(os.environ.get("CLASH_FILE", "/etc/sing-box/clash-meta.yaml"))
+HUB_LOG = Path(os.environ.get("HUB_LOG", "/var/log/q-plus-hub.log"))
+
+MAX_BODY_BYTES = 256 * 1024
+NODE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+MERGE_LOCK = threading.Lock()
+
+REGION_DEFS = [
+    ("🇭🇰 香港节点", re.compile(r"(^|[^a-z])(hk|hkg)([^a-z]|$)|hong\s*kong|香港", re.I)),
+    ("🇯🇵 日本节点", re.compile(r"(^|[^a-z])(jp|jpn)([^a-z]|$)|japan|tokyo|osaka|日本|东京|大阪", re.I)),
+    ("🇸🇬 狮城节点", re.compile(r"(^|[^a-z])(sg|sgp)([^a-z]|$)|singapore|新加坡|狮城", re.I)),
+    ("🇺🇸 美国节点", re.compile(r"(^|[^a-z])(us|usa)([^a-z]|$)|united\s*states|los\s*angeles|san\s*jose|seattle|new\s*york|美国|洛杉矶|硅谷", re.I)),
+    ("🇹🇼 台湾节点", re.compile(r"(^|[^a-z])(tw|twn)([^a-z]|$)|taiwan|taipei|台湾|台北", re.I)),
+    ("🇪🇺 欧洲节点", re.compile(r"(^|[^a-z])(de|uk|gb|fr|nl|eu)([^a-z]|$)|germany|london|frankfurt|france|netherlands|europe|德国|英国|法国|荷兰|欧洲", re.I)),
+]
+
+
+def log_msg(msg: str) -> None:
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(HUB_LOG, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_env(path: Path) -> dict:
+    cfg = {
+        "HUB_BIND": "0.0.0.0",
+        "HUB_PORT": "18888",
+        "HUB_PUSH_TOKEN": "",
+        "HUB_SUB_TOKEN": "",
+        "HUB_RULE_PROFILE": "meta-mrs",
+        "HUB_RULE_CDN": "",
+        "HUB_INCLUDE_LOCAL": "1",
+        "HUB_TLS_CERT": "",
+        "HUB_TLS_KEY": "",
+    }
+    if not path.is_file():
+        return cfg
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        cfg[k] = v
+    return cfg
+
+
+def yaml_quote(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)
+
+
+def _extract_field_from_block(block_lines: list, key: str) -> str:
+    pat_block = re.compile(rf"^\s*(?:-\s+)?{re.escape(key)}\s*:\s*(.+?)\s*$")
+    pat_inline = re.compile(rf"\b{re.escape(key)}\s*:\s*(\"[^\"]*\"|'[^']*'|[^,\}}\s]+)")
+    for ln in block_lines:
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("- {") or s.startswith("{"):
+            m = pat_inline.search(s)
+            if m:
+                return m.group(1).strip().strip('"').strip("'")
+        m = pat_block.match(ln)
+        if m:
+            val = m.group(1).strip()
+            # strip trailing inline comment if unquoted
+            if val and val[0] not in ('"', "'") and " #" in val:
+                val = val.split(" #", 1)[0].strip()
+            return val.strip('"').strip("'")
+    return ""
+
+
+def _replace_name_in_block(block_lines: list, new_name: str) -> list:
+    out = []
+    replaced = False
+    for ln in block_lines:
+        if not replaced:
+            s = ln.strip()
+            if s.startswith("- {") or s.startswith("{"):
+                ln2, n = re.subn(
+                    r'(\bname\s*:\s*)("[^"]*"|\'[^\']*\'|[^,}\s]+)',
+                    lambda m: m.group(1) + yaml_quote(new_name),
+                    ln,
+                    count=1,
+                )
+                if n:
+                    out.append(ln2)
+                    replaced = True
+                    continue
+            m = re.match(r"^(\s*(?:-\s+)?name\s*:\s*).+$", ln)
+            if m:
+                out.append(f"{m.group(1)}{yaml_quote(new_name)}")
+                replaced = True
+                continue
+        out.append(ln)
+    return out
+
+
+def extract_proxies(yaml_text: str) -> list:
+    """Parse `proxies:` list from a Clash/Mihomo YAML without external libraries.
+    Returns list of (name, normalized_lines).
+    """
+    lines = yaml_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    in_proxies = False
+    item_indent = None
+    raw_items = []
+    cur = []
+
+    for ln in lines:
+        stripped = ln.strip()
+        if not in_proxies:
+            if re.match(r"^proxies\s*:\s*(#.*)?$", ln):
+                in_proxies = True
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        indent = len(ln) - len(ln.lstrip(" "))
+        # New top-level key ends `proxies:` section
+        if indent == 0 and not stripped.startswith("-"):
+            break
+
+        if stripped.startswith("- ") or stripped == "-":
+            if item_indent is None:
+                item_indent = indent
+            if indent == item_indent:
+                if cur:
+                    raw_items.append(cur)
+                cur = [ln]
+                continue
+
+        if cur:
+            cur.append(ln)
+
+    if cur:
+        raw_items.append(cur)
+
+    result = []
+    for block in raw_items:
+        base_indent = len(block[0]) - len(block[0].lstrip(" "))
+        norm = []
+        for idx, b_ln in enumerate(block):
+            if idx == 0:
+                norm.append("  " + b_ln[base_indent:].rstrip())
+            else:
+                cur_ind = len(b_ln) - len(b_ln.lstrip(" "))
+                rel = max(2, cur_ind - base_indent)
+                norm.append("  " + (" " * rel) + b_ln.lstrip(" ").rstrip())
+
+        name = _extract_field_from_block(norm, "name")
+        ptype = _extract_field_from_block(norm, "type")
+        server = _extract_field_from_block(norm, "server")
+        port = _extract_field_from_block(norm, "port")
+        if name and ptype and server and port:
+            result.append((name, norm))
+    return result
+
+
+def rule_url(raw_url: str, cdn: str) -> str:
+    cdn = (cdn or "").strip().rstrip("/")
+    if not cdn:
+        return raw_url
+    if cdn.startswith("http://") or cdn.startswith("https://"):
+        if "raw.githubusercontent.com" in cdn:
+            return raw_url
+        return f"{cdn}/{raw_url}"
+    return raw_url
+
+
+def build_rule_providers_and_rules(profile: str, cdn: str) -> str:
+    """Generate rule-providers and rules from >=1k star GitHub repositories."""
+    if profile == "loyalsoldier":
+        # Loyalsoldier/clash-rules (29.6k+ stars) + blackmatrix7/ios_rule_script (28.8k+ stars)
+        ls = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release"
+        bm = "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash"
+        providers = [
+            ("reject", "domain", "yaml", f"{ls}/reject.txt"),
+            ("private", "domain", "yaml", f"{ls}/private.txt"),
+            ("openai", "classical", "yaml", f"{bm}/OpenAI/OpenAI.yaml"),
+            ("claude", "classical", "yaml", f"{bm}/Claude/Claude.yaml"),
+            ("gemini", "classical", "yaml", f"{bm}/Gemini/Gemini.yaml"),
+            ("youtube", "classical", "yaml", f"{bm}/YouTube/YouTube.yaml"),
+            ("netflix", "classical", "yaml", f"{bm}/Netflix/Netflix.yaml"),
+            ("disney", "classical", "yaml", f"{bm}/Disney/Disney.yaml"),
+            ("tiktok", "classical", "yaml", f"{bm}/TikTok/TikTok.yaml"),
+            ("telegramcidr", "ipcidr", "yaml", f"{ls}/telegramcidr.txt"),
+            ("github", "classical", "yaml", f"{bm}/GitHub/GitHub.yaml"),
+            ("google", "domain", "yaml", f"{ls}/google.txt"),
+            ("microsoft", "classical", "yaml", f"{bm}/Microsoft/Microsoft.yaml"),
+            ("icloud", "domain", "yaml", f"{ls}/icloud.txt"),
+            ("apple", "domain", "yaml", f"{ls}/apple.txt"),
+            ("direct", "domain", "yaml", f"{ls}/direct.txt"),
+            ("cncidr", "ipcidr", "yaml", f"{ls}/cncidr.txt"),
+            ("lancidr", "ipcidr", "yaml", f"{ls}/lancidr.txt"),
+            ("proxy", "domain", "yaml", f"{ls}/proxy.txt"),
+        ]
+        lines = [
+            "# 分流规则源: Loyalsoldier/clash-rules (29.6k+★) + blackmatrix7/ios_rule_script (28.8k+★)",
+            "rule-providers:",
+        ]
+        for pname, behav, fmt, url in providers:
+            ext = "yaml"
+            lines.extend([
+                f"  {pname}:",
+                "    type: http",
+                f"    behavior: {behav}",
+                f"    format: {fmt}",
+                f"    url: {yaml_quote(rule_url(url, cdn))}",
+                f"    path: ./ruleset/{pname}.{ext}",
+                "    interval: 86400",
+            ])
+        lines.extend([
+            "",
+            "rules:",
+            "  - RULE-SET,reject,🛑 广告拦截",
+            "  - RULE-SET,private,🎯 全球直连",
+            "  - RULE-SET,lancidr,🎯 全球直连,no-resolve",
+            "  - RULE-SET,openai,🤖 AI 服务",
+            "  - RULE-SET,claude,🤖 AI 服务",
+            "  - RULE-SET,gemini,🤖 AI 服务",
+            "  - RULE-SET,youtube,📺 海外流媒体",
+            "  - RULE-SET,netflix,📺 海外流媒体",
+            "  - RULE-SET,disney,📺 海外流媒体",
+            "  - RULE-SET,tiktok,📺 海外流媒体",
+            "  - RULE-SET,telegramcidr,📲 电报消息,no-resolve",
+            "  - RULE-SET,github,🌐 谷歌与GitHub",
+            "  - RULE-SET,google,🌐 谷歌与GitHub",
+            "  - RULE-SET,microsoft,🪟 微软服务",
+            "  - RULE-SET,icloud,🍎 苹果服务",
+            "  - RULE-SET,apple,🍎 苹果服务",
+            "  - RULE-SET,direct,🎯 全球直连",
+            "  - RULE-SET,cncidr,🎯 全球直连,no-resolve",
+            "  - RULE-SET,proxy,🚀 节点选择",
+            "  - GEOIP,LAN,🎯 全球直连,no-resolve",
+            "  - GEOIP,CN,🎯 全球直连,no-resolve",
+            "  - MATCH,🐟 漏网之鱼",
+        ])
+        return "\n".join(lines) + "\n"
+
+    # Default: MetaCubeX/meta-rules-dat (5.8k+ stars) official high-performance .mrs binary rule-sets
+    base = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo"
+    providers = [
+        ("ads_domain", "domain", f"{base}/geosite/category-ads-all.mrs"),
+        ("private_domain", "domain", f"{base}/geosite/private.mrs"),
+        ("private_ip", "ipcidr", f"{base}/geoip/private.mrs"),
+        ("ai_domain", "domain", f"{base}/geosite/category-ai-!cn.mrs"),
+        ("youtube_domain", "domain", f"{base}/geosite/youtube.mrs"),
+        ("netflix_domain", "domain", f"{base}/geosite/netflix.mrs"),
+        ("disney_domain", "domain", f"{base}/geosite/disney.mrs"),
+        ("tiktok_domain", "domain", f"{base}/geosite/tiktok.mrs"),
+        ("telegram_domain", "domain", f"{base}/geosite/telegram.mrs"),
+        ("telegram_ip", "ipcidr", f"{base}/geoip/telegram.mrs"),
+        ("github_domain", "domain", f"{base}/geosite/github.mrs"),
+        ("google_domain", "domain", f"{base}/geosite/google.mrs"),
+        ("google_ip", "ipcidr", f"{base}/geoip/google.mrs"),
+        ("microsoft_domain", "domain", f"{base}/geosite/microsoft.mrs"),
+        ("apple_cn_domain", "domain", f"{base}/geosite/apple-cn.mrs"),
+        ("apple_domain", "domain", f"{base}/geosite/apple.mrs"),
+        ("cn_domain", "domain", f"{base}/geosite/cn.mrs"),
+        ("cn_ip", "ipcidr", f"{base}/geoip/cn.mrs"),
+        ("proxy_domain", "domain", f"{base}/geosite/geolocation-!cn.mrs"),
+    ]
+    lines = [
+        "# 分流规则源: MetaCubeX/meta-rules-dat (5.8k+★) 官方 .mrs 高性能二进制规则集",
+        "rule-providers:",
+    ]
+    for pname, behav, url in providers:
+        lines.extend([
+            f"  {pname}:",
+            "    type: http",
+            f"    behavior: {behav}",
+            "    format: mrs",
+            f"    url: {yaml_quote(rule_url(url, cdn))}",
+            f"    path: ./ruleset/{pname}.mrs",
+            "    interval: 86400",
+        ])
+    lines.extend([
+        "",
+        "rules:",
+        "  - RULE-SET,ads_domain,🛑 广告拦截",
+        "  - RULE-SET,private_domain,🎯 全球直连",
+        "  - RULE-SET,private_ip,🎯 全球直连,no-resolve",
+        "  - RULE-SET,ai_domain,🤖 AI 服务",
+        "  - RULE-SET,youtube_domain,📺 海外流媒体",
+        "  - RULE-SET,netflix_domain,📺 海外流媒体",
+        "  - RULE-SET,disney_domain,📺 海外流媒体",
+        "  - RULE-SET,tiktok_domain,📺 海外流媒体",
+        "  - RULE-SET,telegram_domain,📲 电报消息",
+        "  - RULE-SET,telegram_ip,📲 电报消息,no-resolve",
+        "  - RULE-SET,github_domain,🌐 谷歌与GitHub",
+        "  - RULE-SET,google_domain,🌐 谷歌与GitHub",
+        "  - RULE-SET,google_ip,🌐 谷歌与GitHub,no-resolve",
+        "  - RULE-SET,microsoft_domain,🪟 微软服务",
+        "  - RULE-SET,apple_cn_domain,🎯 全球直连",
+        "  - RULE-SET,apple_domain,🍎 苹果服务",
+        "  - RULE-SET,cn_domain,🎯 全球直连",
+        "  - RULE-SET,cn_ip,🎯 全球直连,no-resolve",
+        "  - RULE-SET,proxy_domain,🚀 节点选择",
+        "  - MATCH,🐟 漏网之鱼",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _emit_group(name: str, gtype: str, members: list, extra: list = None) -> list:
+    out = [f"  - name: {yaml_quote(name)}", f"    type: {gtype}"]
+    if extra:
+        out.extend(extra)
+    out.append("    proxies:")
+    for m in members:
+        out.append(f"      - {yaml_quote(m)}")
+    return out
+
+
+def merge_all(cfg: dict) -> dict:
+    with MERGE_LOCK:
+        NODES_DIR.mkdir(parents=True, exist_ok=True)
+        sources = []
+        node_files = sorted(NODES_DIR.glob("*.yaml"))
+        seen_stems = set()
+        for nf in node_files:
+            seen_stems.add(nf.stem)
+            sources.append((nf.stem, nf))
+
+        if cfg.get("HUB_INCLUDE_LOCAL", "1") == "1" and LOCAL_CLASH_FILE.is_file():
+            local_stem = os.uname().nodename if hasattr(os, "uname") else "local"
+            if local_stem not in seen_stems:
+                sources.append((local_stem, LOCAL_CLASH_FILE))
+
+        all_proxies = []
+        seen_names = set()
+        node_summary = []
+
+        for stem, path in sources:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            items = extract_proxies(text)
+            added = 0
+            for pname, block in items:
+                final_name = pname
+                if final_name in seen_names:
+                    final_name = f"{stem}-{pname}"
+                    suffix = 2
+                    while final_name in seen_names:
+                        final_name = f"{stem}-{pname}-{suffix}"
+                        suffix += 1
+                    block = _replace_name_in_block(block, final_name)
+                seen_names.add(final_name)
+                all_proxies.append((final_name, block))
+                added += 1
+            node_summary.append({"node": stem, "proxies": added, "file": str(path)})
+
+        proxy_names = [p[0] for p in all_proxies]
+        now_bj = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+        profile = cfg.get("HUB_RULE_PROFILE", "meta-mrs")
+        cdn = cfg.get("HUB_RULE_CDN", "")
+
+        # Match regional groups (only keep non-empty groups)
+        region_groups = []
+        for rname, regex in REGION_DEFS:
+            matched = [n for n in proxy_names if regex.search(n)]
+            if matched:
+                region_groups.append((rname, matched))
+        region_names = [r[0] for r in region_groups]
+        ai_region_names = [r for r in region_names if "香港" not in r]
+
+        out = [
+            "# ============================================================================",
+            f"# Q-PLUS Multi-VPS 统一汇总配置 (Mihomo / Clash Meta)",
+            f"# 生成时间: {now_bj}",
+            f"# 汇总节点源: {len(node_summary)} 台 VPS | 代理条目: {len(proxy_names)} 条 | 规则集: {profile}",
+            "# ============================================================================",
+            "mixed-port: 7890",
+            "allow-lan: false",
+            "bind-address: '*'",
+            "mode: rule",
+            "log-level: warning",
+            "ipv6: true",
+            "unified-delay: true",
+            "tcp-concurrent: true",
+            "find-process-mode: strict",
+            "global-client-fingerprint: chrome",
+            "keep-alive-interval: 30",
+            "",
+            "profile:",
+            "  store-selected: true",
+            "  store-fake-ip: true",
+            "",
+            "sniffer:",
+            "  enable: true",
+            "  parse-pure-ip: true",
+            "  sniff:",
+            "    HTTP:",
+            "      ports: [80, 8080-8880]",
+            "      override-destination: true",
+            "    TLS:",
+            "      ports: [443, 8443]",
+            "    QUIC:",
+            "      ports: [443, 8443]",
+            "",
+            "dns:",
+            "  enable: true",
+            "  ipv6: true",
+            "  enhanced-mode: fake-ip",
+            "  fake-ip-range: 198.18.0.1/16",
+            "  respect-rules: true",
+            "  default-nameserver:",
+            "    - 223.5.5.5",
+            "    - 119.29.29.29",
+            "  nameserver:",
+            "    - https://cloudflare-dns.com/dns-query",
+            "    - https://dns.google/dns-query",
+            "  proxy-server-nameserver:",
+            "    - https://doh.pub/dns-query",
+            "    - https://dns.alidns.com/dns-query",
+            "  direct-nameserver:",
+            "    - https://doh.pub/dns-query",
+            "    - https://dns.alidns.com/dns-query",
+            "  fake-ip-filter:",
+            "    - '+.lan'",
+            "    - '+.local'",
+            "    - 'time.*.com'",
+            "    - 'ntp.*.com'",
+            "    - '+.msftconnecttest.com'",
+            "    - '+.msftncsi.com'",
+            "",
+            "proxies:",
+        ]
+
+        if all_proxies:
+            for _, block in all_proxies:
+                out.extend(block)
+        else:
+            out.append("  # 暂无已同步节点, 请在各 VPS 上运行 q sync setup 绑定并推送")
+
+        out.append("")
+        out.append("proxy-groups:")
+
+        test_extra = [
+            "    url: \"https://www.gstatic.com/generate_204\"",
+            "    interval: 300",
+            "    tolerance: 50",
+        ]
+        fb_extra = [
+            "    url: \"https://www.gstatic.com/generate_204\"",
+            "    interval: 300",
+        ]
+
+        if proxy_names:
+            main_select = ["♻️ 自动选择", "🔯 故障转移"] + region_names + proxy_names + ["DIRECT"]
+            out.extend(_emit_group("🚀 节点选择", "select", main_select))
+            out.extend(_emit_group("♻️ 自动选择", "url-test", proxy_names, test_extra))
+            out.extend(_emit_group("🔯 故障转移", "fallback", proxy_names, fb_extra))
+            out.extend(_emit_group("🤖 AI 服务", "select", ai_region_names + ["🚀 节点选择", "♻️ 自动选择"] + proxy_names))
+            out.extend(_emit_group("📺 海外流媒体", "select", ["🚀 节点选择", "♻️ 自动选择"] + region_names + proxy_names))
+            out.extend(_emit_group("📲 电报消息", "select", ["🚀 节点选择", "♻️ 自动选择"] + region_names))
+            out.extend(_emit_group("🌐 谷歌与GitHub", "select", ["🚀 节点选择", "♻️ 自动选择"] + region_names))
+            out.extend(_emit_group("🪟 微软服务", "select", ["DIRECT", "🚀 节点选择", "♻️ 自动选择"]))
+            out.extend(_emit_group("🍎 苹果服务", "select", ["DIRECT", "🚀 节点选择"]))
+            out.extend(_emit_group("🎯 全球直连", "select", ["DIRECT", "🚀 节点选择"]))
+            out.extend(_emit_group("🛑 广告拦截", "select", ["REJECT", "DIRECT"]))
+            out.extend(_emit_group("🐟 漏网之鱼", "select", ["🚀 节点选择", "♻️ 自动选择", "DIRECT"]))
+            for rname, matched in region_groups:
+                out.extend(_emit_group(rname, "url-test", matched, test_extra))
+        else:
+            for gname in ["🚀 节点选择", "🤖 AI 服务", "📺 海外流媒体", "📲 电报消息", "🌐 谷歌与GitHub", "🪟 微软服务", "🍎 苹果服务", "🎯 全球直连", "🐟 漏网之鱼"]:
+                out.extend(_emit_group(gname, "select", ["DIRECT"]))
+            out.extend(_emit_group("🛑 广告拦截", "select", ["REJECT", "DIRECT"]))
+
+        out.append("")
+        out.append(build_rule_providers_and_rules(profile, cdn))
+
+        content = "\n".join(out)
+        HUB_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=str(HUB_DIR), prefix=".merged-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, MERGED_YAML)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+        return {
+            "ok": True,
+            "total_nodes": len(node_summary),
+            "total_proxies": len(proxy_names),
+            "regions": region_names,
+            "rule_profile": profile,
+            "merged_file": str(MERGED_YAML),
+            "nodes": node_summary,
+        }
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(cfg_ref: dict):
+    class HubHandler(http.server.BaseHTTPRequestHandler):
+        server_version = "Q-PLUS-Hub/1.0"
+
+        def log_message(self, fmt, *args):
+            log_msg(f"{self.client_address[0]} {fmt % args}")
+
+        def _send_json(self, code: int, obj: dict):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_push_auth(self, cfg: dict) -> bool:
+            expected = cfg.get("HUB_PUSH_TOKEN", "")
+            if not expected:
+                return False
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else self.headers.get("X-Hub-Token", "").strip()
+            return bool(token) and hmac.compare_digest(token, expected)
+
+        def do_GET(self):
+            cfg = load_env(HUB_ENV)
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/health":
+                self._send_json(200, {"status": "ok"})
+                return
+
+            if path.startswith("/sub/"):
+                req_token = path[len("/sub/"):].strip("/")
+                expected = cfg.get("HUB_SUB_TOKEN", "")
+                if not expected or not hmac.compare_digest(req_token, expected):
+                    self._send_json(403, {"ok": False, "error": "forbidden"})
+                    return
+                if not MERGED_YAML.is_file():
+                    merge_all(cfg)
+                data = MERGED_YAML.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/yaml; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="Q-PLUS-Merged.yaml"')
+                self.send_header("Profile-Update-Interval", "6")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path == "/api/nodes":
+                if not self._check_push_auth(cfg):
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                nodes = []
+                for nf in sorted(NODES_DIR.glob("*.yaml")):
+                    meta_p = nf.with_suffix(".meta")
+                    meta = {}
+                    if meta_p.is_file():
+                        try:
+                            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                        except Exception:
+                            meta = {}
+                    nodes.append({
+                        "node": nf.stem,
+                        "proxies": meta.get("proxies", len(extract_proxies(nf.read_text(encoding="utf-8", errors="replace")))),
+                        "updated_at": meta.get("updated_at", ""),
+                        "source_ip": meta.get("source_ip", ""),
+                    })
+                self._send_json(200, {"ok": True, "nodes": nodes})
+                return
+
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            cfg = load_env(HUB_ENV)
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if not path.startswith("/api/push/"):
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            if not self._check_push_auth(cfg):
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+
+            node_name = path[len("/api/push/"):].strip("/")
+            if not NODE_NAME_RE.match(node_name):
+                self._send_json(400, {"ok": False, "error": "invalid node name"})
+                return
+
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid content-length"})
+                return
+            if clen <= 0 or clen > MAX_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": f"payload must be 1..{MAX_BODY_BYTES} bytes"})
+                return
+
+            raw = self.rfile.read(clen)
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                self._send_json(400, {"ok": False, "error": "payload must be UTF-8 YAML"})
+                return
+
+            parsed_proxies = extract_proxies(text)
+            if not parsed_proxies:
+                self._send_json(400, {"ok": False, "error": "no valid proxies found in YAML"})
+                return
+
+            NODES_DIR.mkdir(parents=True, exist_ok=True)
+            target = NODES_DIR / f"{node_name}.yaml"
+            fd, tmp = tempfile.mkstemp(dir=str(NODES_DIR), prefix=f".{node_name}-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(text)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, target)
+            except Exception as exc:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            now_bj = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+            meta = {
+                "node": node_name,
+                "proxies": len(parsed_proxies),
+                "updated_at": now_bj,
+                "source_ip": self.headers.get("X-Real-IP") or self.client_address[0],
+            }
+            (NODES_DIR / f"{node_name}.meta").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            summary = merge_all(cfg)
+            log_msg(f"Received node '{node_name}' ({len(parsed_proxies)} proxies) -> merged total {summary['total_proxies']} proxies from {summary['total_nodes']} nodes")
+            self._send_json(200, {
+                "ok": True,
+                "node": node_name,
+                "proxies_in_node": len(parsed_proxies),
+                "total_nodes": summary["total_nodes"],
+                "total_proxies": summary["total_proxies"],
+            })
+
+        def do_PUT(self):
+            self.do_POST()
+
+        def do_DELETE(self):
+            cfg = load_env(HUB_ENV)
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if not path.startswith("/api/node/"):
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            if not self._check_push_auth(cfg):
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            node_name = path[len("/api/node/"):].strip("/")
+            if not NODE_NAME_RE.match(node_name):
+                self._send_json(400, {"ok": False, "error": "invalid node name"})
+                return
+            removed = False
+            for ext in (".yaml", ".meta"):
+                p = NODES_DIR / f"{node_name}{ext}"
+                if p.is_file():
+                    p.unlink()
+                    removed = True
+            summary = merge_all(cfg)
+            self._send_json(200, {"ok": True, "removed": removed, "total_nodes": summary["total_nodes"], "total_proxies": summary["total_proxies"]})
+
+    return HubHandler
+
+
+def cmd_serve() -> int:
+    cfg = load_env(HUB_ENV)
+    bind = cfg.get("HUB_BIND", "0.0.0.0")
+    port = int(cfg.get("HUB_PORT", "18888"))
+    merge_all(cfg)
+    httpd = ThreadingHTTPServer((bind, port), make_handler(cfg))
+
+    cert = cfg.get("HUB_TLS_CERT", "")
+    key = cfg.get("HUB_TLS_KEY", "")
+    scheme = "http"
+    if cert and key and os.path.isfile(cert) and os.path.isfile(key):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=cert, keyfile=key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+
+    def _stop(_sig, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    log_msg(f"Q-PLUS Hub listening on {scheme}://{bind}:{port} (rule_profile={cfg.get('HUB_RULE_PROFILE', 'meta-mrs')})")
+    httpd.serve_forever()
+    return 0
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "merge"
+    cfg = load_env(HUB_ENV)
+    if cmd == "merge":
+        res = merge_all(cfg)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if cmd == "serve":
+        return cmd_serve()
+    print(f"Usage: {sys.argv[0]} {{merge|serve}}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+HUB_PY_EOF
+    chmod 755 "$HUB_SCRIPT"
+}
+
+write_hub_service() {
+    if [ "$INIT_SYS" = systemd ]; then
+        cat >/etc/systemd/system/q-plus-hub.service <<EOF
+[Unit]
+Description=Q-PLUS Multi-VPS YAML Hub & Subscription Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=$HUB_DIR
+ExecStart=/usr/bin/env python3 $HUB_SCRIPT serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+    else
+        cat >/etc/init.d/q-plus-hub <<EOF
+#!/sbin/openrc-run
+description="Q-PLUS Multi-VPS YAML Hub & Subscription Server"
+command="/usr/bin/env"
+command_args="python3 $HUB_SCRIPT serve"
+command_background=true
+pidfile="/run/q-plus-hub.pid"
+
+depend() {
+    need net
+}
+EOF
+        chmod 755 /etc/init.d/q-plus-hub
+    fi
+}
+
+# 节点端: 将当前 VPS 的 clash-meta.yaml 推送到汇总中心 VPS (支持 HTTP Token API 与 SSH/SCP 双模式)
+push_node_yaml() { # push_node_yaml [auto|manual]
+    local mode=${1:-manual}
+    if [ ! -f "$SYNC_ENV" ]; then
+        [ "$mode" = manual ] && yellow "尚未配置多节点同步目标, 请先通过菜单 31 或 q sync setup 绑定汇总中心 VPS"
+        return 1
+    fi
+    local SYNC_MODE=http HUB_URL="" HUB_TOKEN="" NODE_NAME="" HUB_AUTO_PUSH=1 HUB_TLS_INSECURE=0
+    local SSH_TARGET="" SSH_PORT=22 SSH_KEY=""
+    # shellcheck disable=SC1090
+    . "$SYNC_ENV"
+    [ -n "$NODE_NAME" ] || NODE_NAME=$(get_hostname)
+
+    if [ ! -s "$CLASH_FILE" ]; then
+        if [ -f "$CONF_DIR/inbounds.json" ]; then
+            build_node_artifacts --no-push || { [ "$mode" = manual ] && red "生成本地节点 YAML 失败"; return 1; }
+        else
+            [ "$mode" = manual ] && red "未找到本地节点 YAML ($CLASH_FILE), 请先安装 sing-box"
+            return 1
+        fi
+    fi
+
+    local ts; ts=$(date '+%F %T')
+    if [ "$SYNC_MODE" = ssh ]; then
+        if [ -z "$SSH_TARGET" ]; then
+            [ "$mode" = manual ] && red "SSH 同步目标未配置"
+            return 1
+        fi
+        local ssh_opts=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${SSH_PORT:-22}")
+        local scp_opts=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -P "${SSH_PORT:-22}")
+        [ -n "$SSH_KEY" ] && { ssh_opts+=(-i "$SSH_KEY"); scp_opts+=(-i "$SSH_KEY"); }
+        if scp -q "${scp_opts[@]}" "$CLASH_FILE" "${SSH_TARGET}:${HUB_NODES_DIR}/${NODE_NAME}.yaml" 2>/dev/null \
+            && ssh "${ssh_opts[@]}" "$SSH_TARGET" "python3 $HUB_SCRIPT merge >/dev/null 2>&1 || q hub merge >/dev/null 2>&1" 2>/dev/null; then
+            echo "[$ts] [OK] SSH 推送节点 $NODE_NAME 至 $SSH_TARGET 并触发合并" >>"$SYNC_LOG" 2>/dev/null || true
+            [ "$mode" = manual ] && green "已通过 SSH 推送节点 [$NODE_NAME] YAML 至 $SSH_TARGET 并完成汇总合并"
+            return 0
+        else
+            echo "[$ts] [FAIL] SSH 推送节点 $NODE_NAME 至 $SSH_TARGET 失败" >>"$SYNC_LOG" 2>/dev/null || true
+            [ "$mode" = manual ] && red "SSH 推送失败, 请检查密钥免密登录及远端目录 $HUB_NODES_DIR"
+            return 1
+        fi
+    fi
+
+    if [ -z "$HUB_URL" ] || [ -z "$HUB_TOKEN" ]; then
+        [ "$mode" = manual ] && red "汇总中心地址或 Token 未配置"
+        return 1
+    fi
+    local curl_extra=() resp code body n
+    [ "${HUB_TLS_INSECURE:-0}" = 1 ] && curl_extra+=(-k)
+    local endpoint="${HUB_URL%/}/api/push/${NODE_NAME}"
+    for n in 1 2 3; do
+        resp=$(curl -sS -m 15 "${curl_extra[@]}" -w $'\n%{http_code}' -X POST \
+            -H "Authorization: Bearer ${HUB_TOKEN}" \
+            -H "Content-Type: text/yaml; charset=utf-8" \
+            --data-binary "@$CLASH_FILE" \
+            "$endpoint" 2>/dev/null || printf '\n000')
+        code=${resp##*$'\n'}
+        body=${resp%$'\n'*}
+        if [ "$code" = 200 ]; then
+            echo "[$ts] [OK] 推送节点 $NODE_NAME -> $endpoint ($body)" >>"$SYNC_LOG" 2>/dev/null || true
+            if [ "$mode" = manual ]; then
+                green "已推送节点 [$NODE_NAME] YAML 至汇总中心并完成自动合并!"
+                [ -n "$body" ] && echo "  返回: $body"
+            else
+                green "已自动同步更新节点 [$NODE_NAME] YAML 至汇总中心 ($HUB_URL)"
+            fi
+            return 0
+        fi
+        sleep 2
+    done
+    echo "[$ts] [FAIL] 推送节点 $NODE_NAME -> $endpoint 失败 (HTTP $code): $body" >>"$SYNC_LOG" 2>/dev/null || true
+    yellow "同步节点 [$NODE_NAME] YAML 到汇总中心失败 (HTTP $code, 不影响本地节点运行, 可稍后执行 q push 重试)"
+    return 1
+}
+
+setup_node_sync() {
+    [ -x "$SB_BIN" ] && [ -f "$CONF_DIR/inbounds.json" ] || { red "请先在本机安装 sing-box (菜单 2)"; return 1; }
+    local cur_mode=http cur_url="" cur_tok="" cur_node="" cur_ssh="" cur_sp=22 cur_key=""
+    if [ -f "$SYNC_ENV" ]; then
+        cur_mode=$(awk -F= '/^SYNC_MODE=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        cur_url=$(awk -F= '/^HUB_URL=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        cur_tok=$(awk -F= '/^HUB_TOKEN=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        cur_node=$(awk -F= '/^NODE_NAME=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        cur_ssh=$(awk -F= '/^SSH_TARGET=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        cur_sp=$(awk -F= '/^SSH_PORT=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        cur_key=$(awk -F= '/^SSH_KEY=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+    fi
+    [ -n "$cur_node" ] || cur_node=$(get_hostname)
+
+    ui_banner "配置节点自动同步 (节点端 -> 汇总中心 VPS)" "节点变更时自动更新并推送 YAML"
+    echo "提示: 节点名建议包含地区前缀 (如 jp-tokyo / us-la / sg-01 / hk-01), 汇总中心将自动按地区分组!"
+    echo
+    local node_name mode_sel hub_url hub_tok ssh_target ssh_port ssh_key
+    read -rp "本机节点标识名 (仅字母数字 . _ -, 回车默认 ${cur_node}): " node_name
+    node_name=${node_name:-$cur_node}
+    if ! [[ $node_name =~ ^[A-Za-z0-9._-]{1,48}$ ]]; then
+        red "节点标识名无效: $node_name"; return 1
+    fi
+
+    echo "推送方式:"
+    echo "  1. HTTP(S) Token API (推荐, 一键对接汇总中心, 无需配置 SSH 密钥)"
+    echo "  2. SSH / SCP 密钥推送 (零额外开放端口, 需提前配置免密登录)"
+    read -rp "请选择 [1/2, 回车默认 1]: " mode_sel
+    mode_sel=${mode_sel:-1}
+
+    mkdir -p "$WORK_DIR"
+    if [ "$mode_sel" = 2 ]; then
+        read -rp "汇总中心 SSH 目标 (如 root@1.2.3.4) [${cur_ssh}]: " ssh_target
+        ssh_target=${ssh_target:-$cur_ssh}
+        [ -n "$ssh_target" ] || { red "SSH 目标不能为空"; return 1; }
+        read -rp "SSH 端口 [${cur_sp:-22}]: " ssh_port; ssh_port=${ssh_port:-${cur_sp:-22}}
+        read -rp "私钥路径 (留空使用默认 ~/.ssh/id_ed25519 或 id_rsa) [${cur_key}]: " ssh_key
+        ssh_key=${ssh_key:-$cur_key}
+        umask 077
+        cat >"$SYNC_ENV" <<EOF
+SYNC_MODE=ssh
+NODE_NAME=$node_name
+SSH_TARGET=$ssh_target
+SSH_PORT=$ssh_port
+SSH_KEY=$ssh_key
+HUB_AUTO_PUSH=1
+EOF
+        umask 022
+    else
+        read -rp "汇总中心地址 (如 http://1.2.3.4:18888 或 https://hub.example.com) [${cur_url}]: " hub_url
+        hub_url=${hub_url:-$cur_url}
+        hub_url=${hub_url%/}
+        if ! [[ $hub_url =~ ^https?:// ]]; then
+            red "地址必须以 http:// 或 https:// 开头"; return 1
+        fi
+        read -rp "汇总中心推送密钥 (HUB_PUSH_TOKEN) [${cur_tok:+已配置, 回车保留}]: " hub_tok
+        hub_tok=${hub_tok:-$cur_tok}
+        [ -n "$hub_tok" ] || { red "推送密钥不能为空"; return 1; }
+        umask 077
+        cat >"$SYNC_ENV" <<EOF
+SYNC_MODE=http
+NODE_NAME=$node_name
+HUB_URL=$hub_url
+HUB_TOKEN=$hub_tok
+HUB_AUTO_PUSH=1
+HUB_TLS_INSECURE=0
+EOF
+        umask 022
+    fi
+
+    green "节点自动同步已启用! 以后每次安装、重置凭据、切换 SNI 或定时更新时将自动刷新并推送 YAML。"
+    purple "正在生成最新本地 YAML 并立即执行首次推送 ..."
+    build_node_artifacts --no-push
+    push_node_yaml manual
+}
+
+disable_node_sync() {
+    if [ ! -f "$SYNC_ENV" ]; then
+        yellow "本机未配置节点自动同步"; return 0
+    fi
+    rm -f "$SYNC_ENV"
+    green "已取消本机节点自动同步配置"
+}
+
+# 汇总中心端: 初始化 / 合并 / 查看订阅 / 管理节点 / 卸载
+init_hub() {
+    purple "检查并安装 Python 3 (标准库零第三方依赖) ..."
+    pkg_install python3 curl ca-certificates || { red "安装 python3 失败"; return 1; }
+    if ! command -v python3 >/dev/null 2>&1; then
+        red "未检测到 python3, 无法运行汇总中心"; return 1
+    fi
+
+    ensure_hub_script
+    mkdir -p "$HUB_DIR" "$HUB_NODES_DIR"
+    chmod 700 "$HUB_DIR" "$HUB_NODES_DIR"
+
+    local hub_port=18888 hub_bind=0.0.0.0 push_tok sub_tok rule_prof=meta-mrs rule_cdn="" inc_local=1 inp rc_sel
+    if [ -f "$HUB_ENV" ]; then
+        hub_port=$(awk -F= '/^HUB_PORT=/{print $2}' "$HUB_ENV" 2>/dev/null); hub_port=${hub_port:-18888}
+        hub_bind=$(awk -F= '/^HUB_BIND=/{print $2}' "$HUB_ENV" 2>/dev/null); hub_bind=${hub_bind:-0.0.0.0}
+        push_tok=$(awk -F= '/^HUB_PUSH_TOKEN=/{print $2}' "$HUB_ENV" 2>/dev/null)
+        sub_tok=$(awk -F= '/^HUB_SUB_TOKEN=/{print $2}' "$HUB_ENV" 2>/dev/null)
+        rule_prof=$(awk -F= '/^HUB_RULE_PROFILE=/{print $2}' "$HUB_ENV" 2>/dev/null); rule_prof=${rule_prof:-meta-mrs}
+        rule_cdn=$(awk -F= '/^HUB_RULE_CDN=/{print $2}' "$HUB_ENV" 2>/dev/null)
+    fi
+
+    ui_banner "初始化多 VPS 节点汇总中心 (Hub VPS)" "自动合并多机 YAML + >1k★ GitHub 主流分流规则"
+    read -rp "汇总服务监听端口 [${hub_port}]: " inp
+    hub_port=${inp:-$hub_port}
+    if ! [[ $hub_port =~ ^[0-9]+$ ]] || [ "$hub_port" -lt 1 ] || [ "$hub_port" -gt 65535 ]; then
+        red "无效端口: $hub_port"; return 1
+    fi
+    if [ ! -f "$HUB_ENV" ] && port_in_use "$hub_port" tcp; then
+        red "tcp/$hub_port 已被占用, 请更换端口"; return 1
+    fi
+
+    echo
+    echo "选择 GitHub 高星 (>1k★) 主流分流规则集:"
+    echo "  1. MetaCubeX/meta-rules-dat (5.8k+★) 官方 .mrs 二进制规则集 [推荐: Mihomo 内存最低/速度最快]"
+    echo "  2. Loyalsoldier/clash-rules (29.6k+★) + blackmatrix7/ios_rule_script (28.8k+★) 经典 YAML 规则集"
+    read -rp "请选择 [1/2, 回车默认 1]: " rc_sel
+    case ${rc_sel:-1} in
+        2) rule_prof=loyalsoldier ;;
+        *) rule_prof=meta-mrs ;;
+    esac
+
+    [ -n "${push_tok:-}" ] || push_tok=$(rand_alnum 32)
+    [ -n "${sub_tok:-}" ]  || sub_tok=$(rand_alnum 32)
+    if ask_yn "若本机也安装了 sing-box, 是否自动将本机节点合并进统一 YAML? [Y/n]" y; then
+        inc_local=1
+    else
+        inc_local=0
+    fi
+
+    umask 077
+    cat >"$HUB_ENV" <<EOF
+HUB_BIND=$hub_bind
+HUB_PORT=$hub_port
+HUB_PUSH_TOKEN=$push_tok
+HUB_SUB_TOKEN=$sub_tok
+HUB_RULE_PROFILE=$rule_prof
+HUB_RULE_CDN=$rule_cdn
+HUB_INCLUDE_LOCAL=$inc_local
+EOF
+    umask 022
+
+    write_hub_service
+    open_ports "${hub_port}/tcp"
+    svc_enable_now q-plus-hub
+    svc_restart q-plus-hub || true
+    sleep 2
+
+    if ! svc_is_active q-plus-hub; then
+        red "q-plus-hub 服务启动失败, 请查看日志: $HUB_LOG"
+        [ "$INIT_SYS" = systemd ] && journalctl -u q-plus-hub -n 20 --no-pager 2>/dev/null || true
+        return 1
+    fi
+
+    hub_merge_now quiet || true
+    green "多 VPS 汇总中心 (q-plus-hub) 部署并启动成功!"
+    echo
+    hub_show_info
+}
+
+hub_merge_now() { # hub_merge_now [quiet]
+    local mode=${1:-verbose}
+    [ -f "$HUB_ENV" ] || { [ "$mode" != quiet ] && red "本机尚未初始化汇总中心"; return 1; }
+    [ -f "$HUB_SCRIPT" ] || ensure_hub_script
+    local out
+    out=$(python3 "$HUB_SCRIPT" merge 2>&1) || {
+        [ "$mode" != quiet ] && red "合并 YAML 失败: $out"
+        return 1
+    }
+    if [ "$mode" != quiet ]; then
+        local tn tp rp
+        tn=$(jq -r '.total_nodes // 0' <<<"$out" 2>/dev/null || echo "?")
+        tp=$(jq -r '.total_proxies // 0' <<<"$out" 2>/dev/null || echo "?")
+        rp=$(jq -r '.rule_profile // "meta-mrs"' <<<"$out" 2>/dev/null || echo "meta-mrs")
+        green "合并完成: 已聚合 ${tn} 台 VPS 共 ${tp} 条代理 (规则集: ${rp})"
+        echo "  输出文件: $HUB_MERGED_YAML"
+    fi
+}
+
+hub_show_info() {
+    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 31 中选 1 初始化)"; return 1; }
+    local hub_port push_tok sub_tok rule_prof ip
+    hub_port=$(awk -F= '/^HUB_PORT=/{print $2}' "$HUB_ENV" 2>/dev/null)
+    push_tok=$(awk -F= '/^HUB_PUSH_TOKEN=/{print $2}' "$HUB_ENV" 2>/dev/null)
+    sub_tok=$(awk -F= '/^HUB_SUB_TOKEN=/{print $2}' "$HUB_ENV" 2>/dev/null)
+    rule_prof=$(awk -F= '/^HUB_RULE_PROFILE=/{print $2}' "$HUB_ENV" 2>/dev/null)
+    ip=$(get_ip); [ -n "$ip" ] || ip='<汇总VPS_IP>'
+
+    ui_banner "Q-PLUS 多 VPS 汇总中心接入信息" "规则集: ${rule_prof:-meta-mrs}"
+    printf "  ${C_DIM}服务状态${C_RST}    %s  (端口: tcp/%s)\n" "$(svc_is_active q-plus-hub && echo "${C_GREEN}运行中${C_RST}" || echo "${C_RED}未运行${C_RST}")" "$hub_port"
+    printf "  ${C_DIM}合并文件${C_RST}    %s\n" "$HUB_MERGED_YAML"
+    printf "  ${C_DIM}节点目录${C_RST}    %s\n" "$HUB_NODES_DIR"
+    ui_hr light
+    green "=== 1. 客户端一键订阅地址 (Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket) ==="
+    echo "  http://${ip}:${hub_port}/sub/${sub_tok}"
+    echo
+    green "=== 2. 其他 VPS 节点绑定参数 (在其他 VPS 运行 q sync setup 填入) ==="
+    echo "  汇总中心地址: http://${ip}:${hub_port}"
+    echo "  推送密钥:     ${push_tok}"
+    echo
+    yellow "安全提示: 如需 HTTPS 加密订阅与推送, 可使用 Caddy / Nginx 反向代理本机 127.0.0.1:${hub_port}。"
+}
+
+hub_manage_nodes() {
+    [ -f "$HUB_ENV" ] || { red "本机尚未初始化汇总中心"; return 1; }
+    local files=() f idx=1 c target
+    while IFS= read -r f; do
+        [ -n "$f" ] && files+=("$f")
+    done < <(find "$HUB_NODES_DIR" -maxdepth 1 -name '*.yaml' 2>/dev/null | sort)
+
+    ui_banner "汇总中心已收录 VPS 节点列表" "共 ${#files[@]} 台远端 VPS"
+    if [ "${#files[@]}" -eq 0 ]; then
+        yellow "  暂无远端 VPS 推送记录 (若本机已安装 sing-box 且开启本机收录, 本机节点已包含在 merged.yaml 中)"
+        return 0
+    fi
+    for f in "${files[@]}"; do
+        local stem meta_f cnt ts src_ip
+        stem=$(basename "$f" .yaml)
+        meta_f="${f%.yaml}.meta"
+        cnt=$(grep -c '^[[:space:]]*-[[:space:]]*name:' "$f" 2>/dev/null || echo 0)
+        ts="未知"; src_ip="-"
+        if [ -f "$meta_f" ] && command -v jq >/dev/null 2>&1; then
+            ts=$(jq -r '.updated_at // "未知"' "$meta_f" 2>/dev/null)
+            src_ip=$(jq -r '.source_ip // "-"' "$meta_f" 2>/dev/null)
+        fi
+        printf "  %2d. %-18s  代理数: %-2s  来源: %-16s  更新时间: %s\n" "$idx" "$stem" "$cnt" "$src_ip" "$ts"
+        idx=$((idx + 1))
+    done
+    echo
+    read -rp "输入编号删除已下线 VPS 节点并重新合并 (直接回车返回): " c
+    if [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#files[@]}" ]; then
+        target=${files[$((c - 1))]}
+        local del_name; del_name=$(basename "$target" .yaml)
+        if ask_yn "确认移除节点 [$del_name] 并立即重新合并 merged.yaml? [y/N]" n; then
+            rm -f "$target" "${target%.yaml}.meta"
+            hub_merge_now
+        fi
+    fi
+}
+
+hub_switch_rules() {
+    [ -f "$HUB_ENV" ] || { red "本机尚未初始化汇总中心"; return 1; }
+    local cur c new_p
+    cur=$(awk -F= '/^HUB_RULE_PROFILE=/{print $2}' "$HUB_ENV" 2>/dev/null); cur=${cur:-meta-mrs}
+    echo "当前分流规则集: $cur"
+    echo "  1. meta-mrs     — MetaCubeX/meta-rules-dat (5.8k+★) 官方 .mrs 二进制规则集 [推荐]"
+    echo "  2. loyalsoldier — Loyalsoldier/clash-rules (29.6k+★) + blackmatrix7/ios_rule_script (28.8k+★)"
+    read -rp "请选择 [1/2, 回车取消]: " c
+    case $c in
+        1) new_p=meta-mrs ;;
+        2) new_p=loyalsoldier ;;
+        *) return 0 ;;
+    esac
+    kv_set "$HUB_ENV" HUB_RULE_PROFILE "$new_p" 600
+    hub_merge_now
+    green "已切换分流规则集为: $new_p, 客户端刷新订阅即可生效!"
+}
+
+uninstall_hub() {
+    ask_yn "确认卸载多 VPS 汇总中心 (删除服务、收录的节点文件与 merged.yaml)? [y/N]" n || return 0
+    svc_disable_now q-plus-hub
+    if [ "$INIT_SYS" = systemd ]; then
+        rm -f /etc/systemd/system/q-plus-hub.service
+        systemctl daemon-reload
+    else
+        rm -f /etc/init.d/q-plus-hub
+    fi
+    rm -rf "$HUB_DIR" "$HUB_SCRIPT" "$HUB_LOG"
+    green "多 VPS 汇总中心已彻底卸载"
+}
+
+hub_sync_menu() {
+    while true; do
+        clear
+        local role_hint="未配置"
+        [ -f "$HUB_ENV" ] && role_hint="汇总中心 (Hub)"
+        [ -f "$SYNC_ENV" ] && { [ "$role_hint" = "未配置" ] && role_hint="节点端 (Spoke)" || role_hint="Hub + 节点端"; }
+        ui_banner "Q-PLUS  ·  多 VPS 节点自动同步与 YAML 汇总中心" "本机角色: ${role_hint}"
+        echo
+        ui_sec "汇总中心端 (在一台主 VPS 上启用)" "合并多机 YAML + >1k★ GitHub 主流分流 + 订阅服务"
+        ui_row1 1 "部署 / 配置汇总中心 (Hub)"     "开启推送接收与统一 Mihomo YAML 订阅服务" "accent" 26
+        ui_row1 2 "查看订阅链接与节点绑定密钥"    "获取客户端订阅 URL 及其他 VPS 的绑定参数" "" 26
+        ui_row1 3 "管理已汇总的 VPS 节点"         "查看各台 VPS 上报状态、移除下线节点" "" 26
+        ui_row1 4 "立即重新合并 merged.yaml"      "手动触发聚合去重与分流规则刷新" "" 26
+        ui_row1 5 "切换 GitHub 高星分流规则集"    "MetaCubeX .mrs (5.8k★) / Loyalsoldier+blackmatrix7 (29k★)" "" 26
+        ui_row1 6 "卸载汇总中心 (Hub)"            "停止并删除汇总服务与 merged.yaml" "danger" 26
+        echo
+        ui_sec "节点端 (在每台代理 VPS 上启用)" "安装/改端口/重置密钥/换 SNI 时自动推送 YAML"
+        ui_row1 7 "绑定汇总中心 (开启自动同步)"   "支持 HTTP Token 推送或 SSH/SCP 免密推送" "accent" 26
+        ui_row1 8 "立即刷新并推送本机 YAML"       "重新检测 IP、更新 clash-meta.yaml 并推送" "" 26
+        ui_row1 9 "取消本机自动同步"              "移除 sync.env, 停止向汇总中心推送" "danger" 26
+        echo
+        ui_row1 0 "返回主菜单" "" "muted"
+        ui_hr light
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-9]: ")" hc
+        echo
+        case $hc in
+            1) init_hub; pause ;;
+            2) hub_show_info; pause ;;
+            3) hub_manage_nodes; pause ;;
+            4) hub_merge_now; pause ;;
+            5) hub_switch_rules; pause ;;
+            6) uninstall_hub; pause ;;
+            7) setup_node_sync; pause ;;
+            8) build_node_artifacts --no-push && push_node_yaml manual; pause ;;
+            9) disable_node_sync; pause ;;
+            0) return ;;
+            *) red "无效选择"; sleep 1 ;;
+        esac
+    done
+}
+
+# ============================================================================
 # 查看当前需要开放的端口与协议 (实时检测监听状态 + 可一键放行本机防火墙)
 # ============================================================================
 show_required_ports() { # show_required_ports [brief]
@@ -2746,18 +4451,39 @@ show_required_ports() { # show_required_ports [brief]
 
     # 3. AdGuardHome
     if [ -d "$AGH_DIR" ] || [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
-        local agh_wp=${AGH_WEB_PORT:-3000} agh_dp=${AGH_DNS_PORT:-5353}
+        local agh_wp=${AGH_WEB_PORT:-3000} agh_dp=${AGH_DNS_PORT:-5353} agh_waddr=""
         if [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
             local yp yd
-            yp=$(awk '/^http:/{f=1;next} f&&/address:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml" | sed 's/.*://')
+            agh_waddr=$(awk '/^http:/{f=1;next} f&&/address:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml")
+            yp=$(sed 's/.*://' <<<"$agh_waddr")
             yd=$(awk '/^dns:/{f=1;next} f&&/^  port:/{print $2; exit}' "$AGH_DIR/AdGuardHome.yaml")
             [ -n "$yp" ] && agh_wp=$yp
             [ -n "$yd" ] && agh_dp=$yd
         fi
-        opt_rules+=("${agh_wp}/tcp")
-        port_row "$agh_wp" "TCP" "AdGuardHome (Web 面板)" "tcp" "$C_YELLOW" "[按需放行, 建议SSH隧道]" 0
+        if [[ $agh_waddr == 127.* || $agh_waddr == "[::1]:"* || $agh_waddr == localhost:* ]]; then
+            port_row "$agh_wp" "TCP" "AdGuardHome (Web 面板)" "tcp" "$C_DIM" "[仅本机, 通过SSH隧道]" 1
+        else
+            opt_rules+=("${agh_wp}/tcp")
+            port_row "$agh_wp" "TCP" "AdGuardHome (Web 面板)" "tcp" "$C_YELLOW" "[按需放行, 建议SSH隧道]" 0
+        fi
         port_row "$agh_dp" "TCP/UDP" "AdGuardHome (本地 DNS)" "tcp/udp" "$C_DIM" "[仅本机, 勿开放公网]" 1
         rows=$((rows + 1))
+    fi
+
+    # 4. 多 VPS 汇总中心 (q-plus-hub)
+    if [ -f "$HUB_ENV" ]; then
+        local hub_p hub_b
+        hub_p=$(awk -F= '/^HUB_PORT=/{print $2}' "$HUB_ENV" 2>/dev/null)
+        hub_b=$(awk -F= '/^HUB_BIND=/{print $2}' "$HUB_ENV" 2>/dev/null)
+        if [ -n "$hub_p" ]; then
+            if [ "$hub_b" = "127.0.0.1" ]; then
+                port_row "$hub_p" "TCP" "Q-PLUS Hub (多机汇总)" "tcp" "$C_DIM" "[仅本机, 由反代暴露HTTPS]" 1
+            else
+                req_rules+=("${hub_p}/tcp")
+                port_row "$hub_p" "TCP" "Q-PLUS Hub (多机汇总)" "tcp" "$C_GREEN" "[必须放行, 接收同步与订阅]" 0
+            fi
+            rows=$((rows + 1))
+        fi
     fi
 
     if [ "$rows" -eq 0 ]; then
@@ -2790,6 +4516,209 @@ show_required_ports() { # show_required_ports [brief]
 }
 
 # ============================================================================
+# 一键健康与安全自检诊断 (参考 9seconds/mtg doctor & kejilion/sh)
+# ============================================================================
+run_doctor() {
+    load_state
+    local pass=0 warn=0 fail=0
+    doc_ok()   { printf "  ${C_GREEN}[PASS]${C_RST} %s\n" "$*"; pass=$((pass + 1)); }
+    doc_warn() { printf "  ${C_YELLOW}[WARN]${C_RST} %s\n" "$*"; warn=$((warn + 1)); }
+    doc_fail() { printf "  ${C_RED}[FAIL]${C_RST} %s\n" "$*"; fail=$((fail + 1)); }
+
+    ui_banner "Q-PLUS  ·  端到端健康与安全诊断 (doctor)" "自动检测服务 / 安全 / DNS / BBR / 时钟"
+
+    # 1. 核心服务与配置校验
+    echo
+    ui_sec "1. 核心服务与配置校验"
+    if [ -x "$SB_BIN" ]; then
+        if "$SB_BIN" check -C "$CONF_DIR" >/dev/null 2>&1; then
+            doc_ok "sing-box 配置语法校验通过 ($("$SB_BIN" version 2>/dev/null | awk 'NR==1{print $3}'))"
+        else
+            doc_fail "sing-box 配置语法校验失败 ($SB_BIN check -C $CONF_DIR)"
+        fi
+        if svc_is_active sing-box; then
+            doc_ok "sing-box 服务运行中 (DNS 模式: $(cat "$WORK_DIR/dns.active" 2>/dev/null || echo system))"
+        else
+            doc_fail "sing-box 服务未运行"
+        fi
+    else
+        doc_warn "sing-box 尚未安装"
+    fi
+
+    if [ -d "$AGH_DIR" ]; then
+        if svc_is_active AdGuardHome; then
+            doc_ok "AdGuardHome 服务运行中"
+        else
+            doc_fail "AdGuardHome 服务未运行"
+        fi
+    else
+        doc_warn "AdGuardHome 尚未安装"
+    fi
+
+    if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1; then
+        local tp_st
+        tp_st=$(docker inspect -f '{{.State.Status}}' "$TP_NAME" 2>/dev/null || echo missing)
+        if [ "$tp_st" = running ]; then
+            doc_ok "Teleproxy 容器运行中"
+        else
+            doc_fail "Teleproxy 容器状态异常: $tp_st"
+        fi
+    fi
+
+    # 2. 网络暴露安全审计
+    echo
+    ui_sec "2. 网络端口暴露与安全审计"
+    if [ -d "$AGH_DIR" ]; then
+        if list_listening "(0\.0\.0\.0|\*|\[::\]|:::):$AGH_DNS_PORT\b" | grep -q .; then
+            doc_fail "安全风险: AdGuardHome DNS 端口 $AGH_DNS_PORT 暴露在公网接口 (存在开放 DNS 放大攻击风险)"
+        elif list_listening "127\.0\.0\.1:$AGH_DNS_PORT\b" | grep -q .; then
+            doc_ok "AdGuardHome DNS 仅监听 127.0.0.1:$AGH_DNS_PORT (无开放 DNS 风险)"
+        else
+            doc_warn "未检测到 AdGuardHome DNS 监听端口 $AGH_DNS_PORT"
+        fi
+        if list_listening "(0\.0\.0\.0|\*|\[::\]|:::):$AGH_WEB_PORT\b" | grep -q .; then
+            doc_warn "AdGuardHome Web 面板 ($AGH_WEB_PORT) 监听在公网 (HTTP 明文, 建议仅安全组白名单或改为 127.0.0.1 + SSH 隧道)"
+        elif list_listening "127\.0\.0\.1:$AGH_WEB_PORT\b" | grep -q .; then
+            doc_ok "AdGuardHome Web 面板仅监听本机 127.0.0.1:$AGH_WEB_PORT (需通过 SSH 隧道访问)"
+        fi
+    fi
+    if [ -f "$TP_ENV" ]; then
+        local tp_sp
+        tp_sp=$(awk -F= '/^TP_STATS_PORT=/{print $2}' "$TP_ENV" 2>/dev/null)
+        if [ -n "$tp_sp" ]; then
+            if list_listening "(0\.0\.0\.0|\*|\[::\]|:::):$tp_sp\b" | grep -q .; then
+                doc_warn "Teleproxy 统计端口 $tp_sp 暴露在公网, 建议仅绑定 127.0.0.1"
+            else
+                doc_ok "Teleproxy 统计端口 $tp_sp 仅本机可访问"
+            fi
+        fi
+    fi
+
+    # 3. 端到端 DNS 解析、拦截与调优核查
+    echo
+    ui_sec "3. AdGuardHome 端到端解析与去广告检测"
+    if [ -d "$AGH_DIR" ] && svc_is_active AdGuardHome; then
+        local ok_ip ad_ip
+        ok_ip=$(dns_query_a "www.cloudflare.com" "$AGH_DNS_PORT")
+        if [ -n "$ok_ip" ] && [ "$ok_ip" != "0.0.0.0" ]; then
+            doc_ok "正常域名解析通过: www.cloudflare.com -> $ok_ip"
+        else
+            doc_fail "正常域名解析异常: www.cloudflare.com -> ${ok_ip:-无响应}"
+        fi
+        ad_ip=$(dns_query_a "doubleclick.net" "$AGH_DNS_PORT")
+        if [ -z "$ad_ip" ] || [ "$ad_ip" = "0.0.0.0" ]; then
+            doc_ok "去广告拦截生效: doubleclick.net -> ${ad_ip:-NXDOMAIN/空}"
+        else
+            doc_warn "去广告测试域名 doubleclick.net 返回 $ad_ip (可能规则尚未订阅或仍在加载)"
+        fi
+        if [ -f "$(agh_curlrc_path)" ]; then
+            agh_call GET /dns_info
+            if [ "$AGH_CODE" = 200 ]; then
+                local rl opt um
+                rl=$(jq -r '.ratelimit // -1' <<<"$AGH_BODY")
+                opt=$(jq -r '.cache_optimistic // false' <<<"$AGH_BODY")
+                um=$(jq -r '.upstream_mode // "load_balance"' <<<"$AGH_BODY")
+                if [ "$rl" = "0" ] && [ "$opt" = "true" ]; then
+                    doc_ok "AdGuardHome DNS 已优化 (ratelimit=0, optimistic_cache=true, mode=$um)"
+                else
+                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 16 可自动应用调优)"
+                fi
+            fi
+        fi
+    else
+        doc_warn "AdGuardHome 未运行, 跳过 DNS 检测"
+    fi
+
+    # 4. Reality SNI 与内核网络 (BBR + UDP 缓冲区)
+    echo
+    ui_sec "4. Reality 伪装连通性与内核网络加速"
+    if [ -f "$CONF_DIR/inbounds.json" ] && command -v jq >/dev/null 2>&1; then
+        local sni ms
+        sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name // empty' "$CONF_DIR/inbounds.json")
+        if [ -n "$sni" ]; then
+            if ms=$(probe_reality_sni "$sni"); then
+                doc_ok "Reality SNI ($sni) 支持 TLS 1.3 且连通正常 (延迟 ${ms}ms)"
+            else
+                doc_fail "Reality SNI ($sni) TLS 1.3 探测失败, 建议通过菜单 27 切换伪装域名"
+            fi
+        fi
+    fi
+
+    local cc qdisc rmem_mb
+    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
+    qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo "?")
+    rmem_mb=$(( $(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0) / 1048576 ))
+    if [ "$cc" = bbr ] && [ "$rmem_mb" -ge 8 ]; then
+        doc_ok "内核网络加速已生效: BBR (${qdisc}) | UDP rmem_max=${rmem_mb} MiB"
+    else
+        doc_warn "内核网络尚未充分调优 (cc=${cc}, qdisc=${qdisc}, rmem_max=${rmem_mb} MiB; 运行菜单 29 或 q bbr 优化)"
+    fi
+
+    # 5. 系统时钟同步 (对 Reality / Fake-TLS 至关重要) 与资源状态
+    echo
+    ui_sec "5. 时钟同步与系统资源"
+    if command -v timedatectl >/dev/null 2>&1; then
+        if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qx yes \
+            || timedatectl status 2>/dev/null | grep -qiE 'System clock synchronized: yes|NTP synchronized: yes'; then
+            doc_ok "系统时钟已通过 NTP 同步 (避免 Reality / MTProto 握手因时间偏差失败)"
+        else
+            doc_warn "系统时钟未检测到 NTP 同步 (若偏差 >30秒 将导致 Reality / Teleproxy 连接失败)"
+        fi
+    else
+        doc_warn "未安装 timedatectl, 无法自动检查 NTP 状态 (当前时间: $(date '+%F %T %Z'))"
+    fi
+    local mem_mb sw_mb
+    mem_mb=$(get_mem_mb); sw_mb=$(get_swap_mb)
+    if [ "$mem_mb" -le 1024 ] && [ "$sw_mb" -eq 0 ]; then
+        doc_warn "小内存机器 (${mem_mb} MiB) 未开启 Swap, 建议运行菜单 9 防止 OOM"
+    else
+        doc_ok "内存 ${mem_mb} MiB / Swap ${sw_mb} MiB / 根分区剩余 $(get_disk_avail)"
+    fi
+
+    if [ -f "$HUB_ENV" ]; then
+        if svc_is_active q-plus-hub; then
+            local hc_n hc_p
+            hc_n=$(find "$HUB_NODES_DIR" -maxdepth 1 -name '*.yaml' 2>/dev/null | wc -l)
+            hc_p=$(grep -c '^[[:space:]]*-[[:space:]]*name:' "$HUB_MERGED_YAML" 2>/dev/null || echo 0)
+            doc_ok "Q-PLUS Hub 汇总中心运行中 (已收录 ${hc_n} 台远端 VPS, merged.yaml 共 ${hc_p} 条代理)"
+        else
+            doc_fail "Q-PLUS Hub 汇总中心未运行"
+        fi
+    fi
+    if [ -f "$SYNC_ENV" ]; then
+        local sn
+        sn=$(awk -F= '/^NODE_NAME=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        doc_ok "已开启节点自动同步 (本机标识: ${sn:-$(get_hostname)}, 变更时自动推送 YAML)"
+    fi
+
+    echo
+    ui_hr light
+    printf "  诊断汇总: ${C_GREEN}PASS %d${C_RST}  │  ${C_YELLOW}WARN %d${C_RST}  │  ${C_RED}FAIL %d${C_RST}\n" "$pass" "$warn" "$fail"
+    [ "$fail" -eq 0 ]
+}
+
+restart_all_services() {
+    purple "正在重启已安装的代理与 DNS 服务 ..."
+    if [ -d "$AGH_DIR" ]; then
+        "$AGH_DIR/AdGuardHome" -s restart >/dev/null 2>&1 || svc_restart AdGuardHome || true
+        green "  ✓ AdGuardHome 已重启"
+    fi
+    if [ -x "$SB_BIN" ]; then
+        if "$SB_BIN" check -C "$CONF_DIR" >/dev/null 2>&1; then
+            svc_restart sing-box && green "  ✓ sing-box 已重启" || red "  ✗ sing-box 重启失败"
+        else
+            red "  ✗ sing-box 配置校验失败, 已跳过重启"
+        fi
+    fi
+    if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
+        docker restart "$TP_NAME" >/dev/null 2>&1 && green "  ✓ Teleproxy 容器已重启" || red "  ✗ Teleproxy 重启失败"
+    fi
+    if [ -f "$HUB_ENV" ]; then
+        svc_restart q-plus-hub && green "  ✓ Q-PLUS Hub 汇总中心已重启" || red "  ✗ Q-PLUS Hub 重启失败"
+    fi
+}
+
+# ============================================================================
 # 查看日志 (通用, 不强依赖 journalctl)
 # ============================================================================
 follow_log() {
@@ -2813,10 +4742,11 @@ view_logs() {
         ui_sec "维护与安全日志"
         ui_row2 5 "软件每周自动更新日志" ""          6 "DNS 看门狗切换日志" ""
         ui_row2 7 "系统安全补丁自动安装日志" ""      8 "系统漏洞 / 安全更新报告" ""
+        ui_row2 9 "多 VPS 同步与汇总中心日志" ""
         echo
         ui_row1 0 "返回主菜单" "" "muted"
         ui_hr light
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-8]: ")" lc
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-9]: ")" lc
         echo
         case $lc in
             1)
@@ -2904,6 +4834,21 @@ view_logs() {
                 fi
                 pause
                 ;;
+            9)
+                if [ -s "$HUB_LOG" ]; then
+                    purple "=== 汇总中心日志 ($HUB_LOG, 最近 60 行) ==="
+                    tail -n 60 "$HUB_LOG"
+                fi
+                if [ -s "$SYNC_LOG" ]; then
+                    echo
+                    purple "=== 节点同步推送日志 ($SYNC_LOG, 最近 60 行) ==="
+                    tail -n 60 "$SYNC_LOG"
+                fi
+                if [ ! -s "$HUB_LOG" ] && [ ! -s "$SYNC_LOG" ]; then
+                    yellow "暂无多 VPS 同步或汇总中心日志"
+                fi
+                pause
+                ;;
             0) return ;;
             *) red "无效选择"; sleep 1 ;;
         esac
@@ -2920,7 +4865,7 @@ do_backup() {
     local f items=() p old
     mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
     f="$BACKUP_DIR/q-plus-$(date +%Y%m%d-%H%M%S).tar.gz"
-    for p in etc/sing-box etc/teleproxy opt/AdGuardHome/AdGuardHome.yaml opt/AdGuardHome/.agh.env \
+    for p in etc/sing-box etc/teleproxy etc/q-plus-hub opt/AdGuardHome/AdGuardHome.yaml opt/AdGuardHome/.agh.env \
         opt/AdGuardHome/.agh.curlrc usr/local/lib/sb/schedule.env; do
         [ -e "/$p" ] && items+=("$p")
     done
@@ -2934,8 +4879,9 @@ do_backup() {
 
 do_restore() {
     local files=() f n c
-    # shellcheck disable=SC2207
-    files=($(ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null))
+    while IFS= read -r f; do
+        [ -n "$f" ] && files+=("$f")
+    done < <(ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null || true)
     if [ "${#files[@]}" -eq 0 ]; then yellow "未找到备份 (目录: $BACKUP_DIR)"; return 1; fi
     echo "可用备份 (新 -> 旧, 仅保留最近 5 份):"
     n=1
@@ -2983,8 +4929,9 @@ backup_menu() {
 
 delete_backups_interactive() {
     local files=() f n c
-    # shellcheck disable=SC2207
-    files=($(ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null))
+    while IFS= read -r f; do
+        [ -n "$f" ] && files+=("$f")
+    done < <(ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null || true)
     if [ "${#files[@]}" -eq 0 ]; then yellow "暂无历史配置备份 ($BACKUP_DIR)"; return 0; fi
     echo "当前历史配置备份 (共 ${#files[@]} 份, 目录 $BACKUP_DIR):"
     n=1
@@ -3146,11 +5093,13 @@ close_ports() { # 参数: 端口/协议 ...
 }
 
 reset_credentials() {
-    local f=$CONF_DIR/inbounds.json uuid short_id vp hp tp ov oh ot ip fp pbk sni name tmp
+    local f=$CONF_DIR/inbounds.json uuid hy2_pass tuic_pass short_id vp hp tp ov oh ot keys private_key public_key rotate_keys=0 tmp
     [ -x "$SB_BIN" ] && [ -f "$f" ] || { red "请先安装 sing-box"; return 1; }
-    pbk=$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)
-    [ -n "$pbk" ] || { red "未能从 $URL_FILE 读取 Reality 公钥, 无法重建节点链接"; return 1; }
-    ask_yn "将重新生成 UUID、short_id 与三个端口, 旧节点链接立即失效。继续? [y/N]" n || return 0
+    load_state
+    ask_yn "将重新生成 UUID、独立密码、short_id 与三个端口, 旧节点链接立即失效。继续? [y/N]" n || return 0
+    if ask_yn "是否同时轮换 Reality 公私钥对 (推荐, 更彻底)? [Y/n]" y; then
+        rotate_keys=1
+    fi
 
     ov=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .listen_port' "$f")
     oh=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .listen_port' "$f")
@@ -3158,15 +5107,29 @@ reset_credentials() {
     USED_PORTS=" "
     pick_port vp tcp; pick_port hp udp; pick_port tp udp
     uuid=$("$SB_BIN" generate uuid)
+    hy2_pass=$(rand_alnum 24)
+    tuic_pass=$(rand_alnum 24)
     short_id=$(openssl rand -hex 4 2>/dev/null)
     [ -n "$short_id" ] || short_id=$(rand_hex16 | cut -c1-8)
 
+    if [ "$rotate_keys" -eq 1 ]; then
+        keys=$("$SB_BIN" generate reality-keypair)
+        private_key=$(awk '/PrivateKey:/ {print $2}' <<<"$keys")
+        public_key=$(awk '/PublicKey:/ {print $2}' <<<"$keys")
+        [ -n "$private_key" ] && [ -n "$public_key" ] || { red "生成 Reality 密钥失败"; return 1; }
+    else
+        private_key=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.private_key // empty' "$f")
+        public_key=${REALITY_PBK:-$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)}
+        [ -n "$public_key" ] || { red "未能读取 Reality 公钥, 请选择轮换 Reality 公私钥对"; return 1; }
+    fi
+
     cp -f "$f" "$f.bak"
     tmp=$(mktemp)
-    if ! jq --arg u "$uuid" --arg sid "$short_id" --argjson v "$vp" --argjson h "$hp" --argjson t "$tp" '
-        (.inbounds[] | select(.tag=="vless-reality")) |= (.listen_port = $v | .users[0].uuid = $u | .tls.reality.short_id = [$sid]) |
-        (.inbounds[] | select(.tag=="hysteria2"))     |= (.listen_port = $h | .users[0].password = $u) |
-        (.inbounds[] | select(.tag=="tuic"))          |= (.listen_port = $t | .users[0].uuid = $u | .users[0].password = $u)
+    if ! jq --arg u "$uuid" --arg hp2 "$hy2_pass" --arg tp2 "$tuic_pass" --arg sid "$short_id" --arg pk "$private_key" \
+        --argjson v "$vp" --argjson h "$hp" --argjson t "$tp" '
+        (.inbounds[] | select(.tag=="vless-reality")) |= (.listen_port = $v | .users[0].uuid = $u | .tls.reality.private_key = $pk | .tls.reality.short_id = [$sid]) |
+        (.inbounds[] | select(.tag=="hysteria2"))     |= (.listen_port = $h | .users[0].password = $hp2) |
+        (.inbounds[] | select(.tag=="tuic"))          |= (.listen_port = $t | .users[0].uuid = $u | .users[0].password = $tp2)
         ' "$f" >"$tmp"; then
         rm -f "$tmp"; red "修改配置失败, 已保持原配置"; return 1
     fi
@@ -3181,23 +5144,12 @@ reset_credentials() {
     fi
     rm -f "$f.bak"
 
+    set_state REALITY_PBK "$public_key"
     open_ports "$vp/tcp" "$hp/udp" "$tp/udp"
     close_ports "$ov/tcp" "$oh/udp" "$ot/udp"
 
-    ip=$(get_ip); [ -n "$ip" ] || ip='<服务器IP>'
-    fp=$(openssl x509 -noout -fingerprint -sha256 -in "$WORK_DIR/cert.pem" | cut -d= -f2 | sed 's/:/%3A/g')
-    sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name' "$f")
-    name=$(get_hostname)
-    umask 077
-    cat >"$URL_FILE" <<EOF
-vless://${uuid}@${ip}:${vp}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=firefox&pbk=${pbk}&sid=${short_id}&type=tcp&headerType=none#${name}-reality
-
-hysteria2://${uuid}@${ip}:${hp}/?sni=www.bing.com&insecure=1&pinSHA256=${fp}&alpn=h3&obfs=none#${name}-hy2
-
-tuic://${uuid}:${uuid}@${ip}:${tp}?sni=www.bing.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#${name}-tuic
-EOF
-    umask 022
-    green "已重置 UUID、short_id 与端口, 新节点链接 (已保存到 $URL_FILE):"
+    build_node_artifacts
+    green "已重置所有节点凭据与端口, 新节点链接与订阅已更新 ($URL_FILE):"
     echo
     cat "$URL_FILE"
     echo
@@ -3274,8 +5226,22 @@ show_status() {
         tp_upd_s="$(ui_dot_dim) ${C_DIM}TP自更 未启${C_RST}"
     fi
 
+    local hub_s=""
+    if [ -f "$HUB_ENV" ]; then
+        local hp hn
+        hp=$(awk -F= '/^HUB_PORT=/{print $2}' "$HUB_ENV" 2>/dev/null)
+        hn=$(find "$HUB_NODES_DIR" -maxdepth 1 -name '*.yaml' 2>/dev/null | wc -l)
+        hub_s="$(svc_is_active q-plus-hub && ui_dot_on || ui_dot_off) Hub汇总 ${C_DIM}:${hp:-?} (${hn}机)${C_RST}"
+    fi
+    if [ -f "$SYNC_ENV" ]; then
+        local sn
+        sn=$(awk -F= '/^NODE_NAME=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        local sync_s="$(ui_dot_on) 自动推送 ${C_DIM}${sn:-$(get_hostname)}${C_RST}"
+        [ -n "$hub_s" ] && hub_s="${hub_s} ${C_DIM}│${C_RST} ${sync_s}" || hub_s="$sync_s"
+    fi
+
     ui_banner "Q-PLUS  ·  VPS 代理与安全运维面板" "快捷键: q / Q" "${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}"
-    printf "  ${C_DIM}系统环境${C_RST}  %s ${C_DIM}(%s · %s · %s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS" "$tz"
+    printf "  ${C_DIM}系统环境${C_RST}  %s ${C_DIM}(%s · %s · %s · 网络:%s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS" "$tz" "$(get_bbr_status)"
     printf "  ${C_DIM}资源状态${C_RST}  内存 %sM${C_DIM}(余%sM)${C_RST} %b  ${C_DIM}·${C_RST}  Swap %sM  ${C_DIM}·${C_RST}  磁盘余 %s\n" \
         "$mem_t" "$mem_a" "$(ui_bar "$mem_pct" 8)" "$sw_t" "$dsk"
     ui_hr light
@@ -3288,6 +5254,7 @@ show_status() {
         printf "  ${C_DIM}定时维护${C_RST}  %b  %b\n" "$os_st" "$upd_s"
         printf "            %b ${C_DIM}(北京时间)${C_RST}\n" "$tp_upd_s"
     fi
+    [ -n "$hub_s" ] && printf "  ${C_DIM}多机汇总${C_RST}  %b\n" "$hub_s"
     ui_hr heavy
 }
 
@@ -3306,12 +5273,14 @@ main_menu() {
         echo
         ui_sec "代理节点" "sing-box · VLESS-Reality / Hysteria2 / TUIC"
         ui_row2 2  "安装 sing-box" ""                  3  "彻底卸载 sing-box (含日志)" "danger"
-        ui_row2 4  "查看节点链接" ""                   5  "重置 UUID / short_id 与端口" ""
+        ui_row2 4  "节点链接 / 本地订阅 / 二维码" ""   5  "重置凭据、密钥与端口" ""
+        ui_row2 27 "切换 Reality 伪装域名 (测速)" ""   28 "安全分流策略 (防 BT / 防 SSRF)" ""
 
         echo
-        ui_sec "系统安全与小机器优化" "${PKG_MGR} · 北京时间 07:00"
+        ui_sec "系统安全与网络优化" "${PKG_MGR} · BBR / UDP / 补丁"
         ui_row2 6  "开启系统自动打补丁 (自动重启)" ""  7  "立即升级系统软件" ""
         ui_row2 8  "扫描系统漏洞 / 安全更新" ""        9  "自动配置 Swap 交换空间 (≤2G)" ""
+        ui_row2 29 "开启 BBR + QUIC/UDP 缓冲区加速" ""
 
         echo
         ui_sec "软件与脚本更新" "每周日北京时间 07:00"
@@ -3320,31 +5289,32 @@ main_menu() {
         ui_row2 14 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
 
         echo
-        ui_sec "去广告 DNS" "AdGuardHome · 标准 / 轻量模式"
+        ui_sec "去广告 DNS" "AdGuardHome · 并行 DoH / 乐观缓存"
         ui_row2 15 "安装并接入 sing-box" ""            16 "订阅 / 校验规则 (切换模式)" ""
         ui_row2 17 "卸载 AdGuardHome" "danger"
 
         echo
-        ui_sec "Telegram 代理" "Teleproxy Docker · Fake-TLS"
+        ui_sec "Telegram 代理" "Teleproxy Docker · Fake-TLS + 随机填充"
         ui_row2 18 "部署 Teleproxy" ""                 19 "开启/管理 Teleproxy 自动更新" ""
         ui_row2 20 "查看连接链接与二维码" ""           21 "立即更新 Teleproxy 镜像" ""
         ui_row2 22 "卸载 Teleproxy" "danger"
 
         echo
-        ui_sec "诊断、维护与退出"
-        ui_row2 23 "查看需开放的端口与协议" ""         24 "配置备份与恢复" ""
-        ui_row2 25 "删除备份与清理缓存" ""             26 "查看运行与更新日志" ""
+        ui_sec "诊断、多机汇总与退出"
+        ui_row2 23 "查看需开放的端口与协议" ""           24 "配置备份与恢复" ""
+        ui_row2 25 "删除备份与清理缓存" ""               26 "查看运行与更新日志" ""
+        ui_row2 30 "一键健康与安全诊断 (doctor)" "accent" 31 "多 VPS 节点同步与 YAML 汇总" "accent"
         ui_row2 0  "退出面板" "muted"
 
         ui_hr light
-        printf " ${C_DIM}快捷命令: q status │ q update │ q backup │ q clean │ q links${C_RST}\n"
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-26]: ")" choice
+        printf " ${C_DIM}快捷命令: q status │ q doctor │ q hub │ q push │ q sub │ q bbr │ q update${C_RST}\n"
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-31]: ")" choice
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
             2)  install_singbox; pause ;;
             3)  uninstall_singbox; pause ;;
-            4)  show_nodes; pause ;;
+            4)  export_subscription; pause ;;
             5)  reset_credentials; pause ;;
             6)  enable_os_autoupdate; pause ;;
             7)  upgrade_now; pause ;;
@@ -3367,6 +5337,11 @@ main_menu() {
             24) backup_menu; pause ;;
             25) cleanup_menu; pause ;;
             26) view_logs ;;
+            27) change_reality_sni; pause ;;
+            28) manage_route_rules; pause ;;
+            29) optimize_network; pause ;;
+            30) run_doctor; pause ;;
+            31) hub_sync_menu ;;
             0)  exit 0 ;;
             *)  red "无效选择"; sleep 1 ;;
         esac
@@ -3400,6 +5375,31 @@ migrate_schedule
 case "${1:-menu}" in
     menu|"") main_menu ;;
     status)  show_status ;;
+    doctor)  run_doctor ;;
+    restart) restart_all_services ;;
+    ports)   show_required_ports ;;
+    bbr)     optimize_network ;;
+    sub)     export_subscription b64 ;;
+    push)    build_node_artifacts --no-push && push_node_yaml manual ;;
+    sync)
+        case "${2:-menu}" in
+            setup) setup_node_sync ;;
+            push)  build_node_artifacts --no-push && push_node_yaml manual ;;
+            off)   disable_node_sync ;;
+            *)     hub_sync_menu ;;
+        esac
+        ;;
+    hub)
+        case "${2:-menu}" in
+            init)      init_hub ;;
+            merge)     hub_merge_now ;;
+            info)      hub_show_info ;;
+            nodes)     hub_manage_nodes ;;
+            rules)     hub_switch_rules ;;
+            uninstall) uninstall_hub ;;
+            *)         hub_sync_menu ;;
+        esac
+        ;;
     update)
         if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
             pkg_install curl jq ca-certificates tar >/dev/null 2>&1
@@ -3410,5 +5410,5 @@ case "${1:-menu}" in
     backup)  do_backup ;;
     clean)   clean_caches_and_baks keep1 ;;
     links)   show_nodes; echo; show_teleproxy_link ;;
-    *)       echo "用法: q [menu|status|update|backup|clean|links]   (不带参数进入菜单)"; exit 2 ;;
+    *)       echo "用法: q [menu|status|doctor|hub|sync|push|update|restart|ports|links|sub|bbr|backup|clean]   (不带参数进入菜单)"; exit 2 ;;
 esac
