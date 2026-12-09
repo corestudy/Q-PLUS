@@ -93,7 +93,7 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 
 #### 快速配置多机汇总（傻瓜式 2 步完成）
 1. **在主汇总 VPS 上**：直接执行 `curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- hub-auto`（若本机已装好 Q-PLUS 可直接运行 `sudo q hub auto`），脚本自动完成部署并打印 **客户端订阅地址** 和 **其他 VPS 一键加入命令**。
-2. **在其他任意 VPS 上**：整行复制粘贴主 VPS 输出的 `join` 命令回车（自动按 GeoIP 地区命名防冲突、未装机则自动全套部署、已装机 2 秒完成绑定并推送），客户端导入主 VPS 的 `http://<HUB_IP>:<PORT>/sub/<SUB_TOKEN>` 即可永久自动同步全部节点（响应头自带 `Profile-Update-Interval: 6` 自动定时刷新）。
+2. **在其他任意 VPS 上**：整行复制粘贴主 VPS 输出的 `join` 命令回车（自动按 GeoIP 地区命名防冲突、未装机则自动全套部署、已装机 2 秒完成绑定并推送），客户端导入主 VPS 的 `http://<HUB_IP>:<PORT>/sub/<SUB_TOKEN>` 即可永久自动同步全部节点（响应头自带 `Profile-Update-Interval: 1` 每小时自动刷新，支持 `HUB_SUB_NAME` / `HUB_SUB_INTERVAL` 自定义）。
 
 ### 3. 内核网络加速（TCP BBR + QUIC/UDP 缓冲区调优）
 - 依据 VPS 物理内存自适应配置 `net.core.rmem_max` / `wmem_max`（16 / 25 / 64 MiB）、`fq + bbr`、`tcp_fastopen`、`tcp_mtu_probing` 与 `tcp_slow_start_after_idle=0`，持久化至 `/etc/sysctl.d/99-q-plus-net.conf`。
@@ -124,7 +124,7 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 | `2` – `5` | 安装 / 彻底卸载 `sing-box`、**查看节点链接 / 本地订阅 / 二维码**（`4`）、**重置凭据、密钥与端口**（`5`） |
 | `27` – `28` | **切换 Reality 伪装域名（自动 TLS 1.3 测速）**（`27`）、**安全分流策略（防 BT / 防 SSRF）**（`28`） |
 | `6` – `9`, `29` | 开启系统自动打补丁（含自动重启）、立即升级系统、漏洞扫描、自动配置 Swap、**开启 BBR + QUIC/UDP 缓冲区加速**（`29`） |
-| `10` – `14` | 开启/修改/关闭每周软件自动更新（按组件开关）、立即更新 `sing-box` / `AdGuardHome` / `Q-PLUS` 脚本 |
+| `10` – `14` | 开启/修改/关闭每周自动更新（支持按组件开关：**Q-PLUS 脚本与汇总引擎** / `sing-box` / `AdGuardHome` / `Teleproxy`）、立即更新各组件与脚本 |
 | `15` – `17` | 安装并接入 `AdGuardHome`（自动并行 DoH + 乐观缓存 + 去限速）、订阅/校验规则（切换标准/轻量模式）、卸载 |
 | `18` – `22` | 部署 `Teleproxy`（Fake-TLS + 随机填充）、开启/管理自动更新、查看链接与二维码、立即更新镜像、卸载 |
 | `23` – `26` | 查看需开放端口与协议（`23`）、配置备份与恢复（`24`）、删除备份与清理缓存（`25`）、查看运行与更新日志（`26`） |

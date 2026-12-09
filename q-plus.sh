@@ -95,6 +95,7 @@ CACHED_IP=""
 AUTO_CORE=1
 AUTO_AGH=1
 AUTO_TP=1
+AUTO_SELF=1
 AGH_RULE_MODE=full
 BJ_OFFSET_MIN=480
 DOW_NAMES=(Sun Mon Tue Wed Thu Fri Sat)
@@ -1045,13 +1046,48 @@ scan_vuln() {
     return 0
 }
 
+update_self_script() {
+    local url="https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh"
+    local target="/usr/local/bin/q-plus.sh"
+    local tmp
+    tmp=$(mktemp) || return 1
+    if ! curl -fsSL "${CURL_RETRY[@]}" -m 30 -H 'Cache-Control: no-cache' "${url}?_=$(date +%s)" -o "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        log "拉取 Q-PLUS 最新脚本失败, 跳过"
+        return 1
+    fi
+    sed -i 's/\r$//' "$tmp" 2>/dev/null || true
+    if [ ! -s "$tmp" ] || ! head -n 1 "$tmp" | grep -q '^#!/usr/bin/env bash' || ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        log "Q-PLUS 新版脚本校验未通过, 跳过更新"
+        return 1
+    fi
+    if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
+        rm -f "$tmp"
+        log "Q-PLUS 脚本已是最新"
+        return 0
+    fi
+    mkdir -p /usr/local/bin
+    [ -f "$target" ] && cp -p "$target" "$target.bak" 2>/dev/null || true
+    mv -f "$tmp" "$target" && chmod 755 "$target"
+    ln -sf "$target" /usr/local/bin/q 2>/dev/null || true
+    ln -sf "$target" /usr/local/bin/Q 2>/dev/null || true
+    log "Q-PLUS 脚本已自动更新至最新版本"
+    if [ -f /etc/q-plus-hub/hub.env ]; then
+        "$target" hub merge >/dev/null 2>&1 && log "已热更新 q-plus-hub 引擎并重新合并 merged.yaml" || true
+    fi
+    return 0
+}
+
 case "${1:-all}" in
     core-install) update_core install ;;
     core)         update_core update ;;
     agh)          update_agh ;;
     teleproxy)    update_teleproxy ;;
+    self)         update_self_script ;;
     scan)         scan_vuln ;;
     all)
+        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 14 可手动更新)"; fi
         if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update; else log "sing-box 已设为仅手动更新, 跳过 (菜单 12 可手动更新)"; fi
         if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 13 可手动更新)"; fi
         if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 21 可手动更新)"; fi
@@ -1060,7 +1096,7 @@ case "${1:-all}" in
         fi
         scan_vuln
         ;;
-    *) echo "usage: $0 {core-install|core|agh|teleproxy|scan|all}"; exit 2 ;;
+    *) echo "usage: $0 {core-install|core|agh|teleproxy|self|scan|all}"; exit 2 ;;
 esac
 trim_log
 exit 0
@@ -2357,7 +2393,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     local cur_t=${UPDATE_TIME:-07:00} inp parsed out d h m
     if [ "$mode" = auto ]; then
         parsed=$cur_t
-        AUTO_CORE=${AUTO_CORE:-1}; AUTO_AGH=${AUTO_AGH:-1}; AUTO_TP=${AUTO_TP:-1}
+        AUTO_SELF=${AUTO_SELF:-1}; AUTO_CORE=${AUTO_CORE:-1}; AUTO_AGH=${AUTO_AGH:-1}; AUTO_TP=${AUTO_TP:-1}
     else
         echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关。"
         while true; do
@@ -2369,6 +2405,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
         done
 
         echo "选择需要自动更新的组件 (回车=是; 选否则只能在菜单里手动更新):"
+        if ask_yn "  - Q-PLUS 脚本与汇总引擎 (跟随 GitHub 最新) [Y/n]" "$([ "${AUTO_SELF:-1}" = 1 ] && echo y || echo n)"; then AUTO_SELF=1; else AUTO_SELF=0; fi
         if ask_yn "  - sing-box 内核 [Y/n]" "$([ "${AUTO_CORE:-1}" = 1 ] && echo y || echo n)"; then AUTO_CORE=1; else AUTO_CORE=0; fi
         if ask_yn "  - AdGuardHome [Y/n]" "$([ "${AUTO_AGH:-1}" = 1 ] && echo y || echo n)"; then AUTO_AGH=1; else AUTO_AGH=0; fi
         if ask_yn "  - Teleproxy 镜像 (跟随 :latest) [Y/n]" "$([ "${AUTO_TP:-1}" = 1 ] && echo y || echo n)"; then AUTO_TP=1; else AUTO_TP=0; fi
@@ -2377,6 +2414,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     mkdir -p "$LIB_DIR"
     kv_set "$SCHED_ENV" UPDATE_TIME "$parsed"
     kv_set "$SCHED_ENV" UPDATE_TZ bj
+    kv_set "$SCHED_ENV" AUTO_SELF "$AUTO_SELF"
     kv_set "$SCHED_ENV" AUTO_CORE "$AUTO_CORE"
     kv_set "$SCHED_ENV" AUTO_AGH "$AUTO_AGH"
     kv_set "$SCHED_ENV" AUTO_TP "$AUTO_TP"
@@ -2387,7 +2425,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     read -r d h m <<<"$out"
     green "已开启: 每周日 ${parsed} (北京时间, ±5分钟) 自动更新, 并扫描一次系统漏洞"
     echo "  对应服务器本地时间: 周${DOW_CN[$d]} ${h}:${m} (时区 $(date +%Z))"
-    echo "  自动更新组件: sing-box=$([ "$AUTO_CORE" = 1 ] && echo 是 || echo 否)  AdGuardHome=$([ "$AUTO_AGH" = 1 ] && echo 是 || echo 否)  Teleproxy=$([ "$AUTO_TP" = 1 ] && echo 是 || echo 否)"
+    echo "  自动更新组件: Q-PLUS=$([ "$AUTO_SELF" = 1 ] && echo 是 || echo 否)  sing-box=$([ "$AUTO_CORE" = 1 ] && echo 是 || echo 否)  AdGuardHome=$([ "$AUTO_AGH" = 1 ] && echo 是 || echo 否)  Teleproxy=$([ "$AUTO_TP" = 1 ] && echo 是 || echo 否)"
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
@@ -2534,6 +2572,9 @@ update_self() {
             ln -sf "$SHORTCUT_BIN" "$link" 2>/dev/null || true
         fi
     done
+    if [ -f "$HUB_ENV" ]; then
+        bash "$SHORTCUT_BIN" hub merge >/dev/null 2>&1 || true
+    fi
     green "Q-PLUS 脚本已更新至最新版本 (旧版备份: $SHORTCUT_BIN.bak), 正在重新加载面板 ..."
     sleep 1
     exec bash "$SHORTCUT_BIN"
@@ -3328,6 +3369,7 @@ def load_env(path: Path) -> dict:
         "HUB_RULE_CDN": "",
         "HUB_INCLUDE_LOCAL": "1",
         "HUB_SUB_NAME": "Q-PLUS.yaml",
+        "HUB_SUB_INTERVAL": "1",
         "HUB_TLS_CERT": "",
         "HUB_TLS_KEY": "",
     }
@@ -3825,6 +3867,42 @@ def make_handler(cfg_ref: dict):
             token = auth[7:].strip() if auth.startswith("Bearer ") else self.headers.get("X-Hub-Token", "").strip()
             return bool(token) and hmac.compare_digest(token, expected)
 
+        def _serve_sub(self, cfg: dict, head_only: bool = False):
+            parsed = urlparse(self.path)
+            req_token = parsed.path[len("/sub/"):].strip("/")
+            expected = cfg.get("HUB_SUB_TOKEN", "")
+            if not expected or not hmac.compare_digest(req_token, expected):
+                self._send_json(403, {"ok": False, "error": "forbidden"})
+                return
+            if not MERGED_YAML.is_file():
+                merge_all(cfg)
+            data = MERGED_YAML.read_bytes()
+            sub_name = re.sub(r"[^A-Za-z0-9._-]", "", cfg.get("HUB_SUB_NAME", "Q-PLUS.yaml")) or "Q-PLUS.yaml"
+            interval = re.sub(r"[^0-9]", "", cfg.get("HUB_SUB_INTERVAL", "1")) or "1"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/yaml; charset=utf-8")
+            self.send_header("Content-Disposition", f"attachment; filename={sub_name}")
+            self.send_header("Profile-Update-Interval", interval)
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(data)
+
+        def do_HEAD(self):
+            cfg = load_env(HUB_ENV)
+            path = urlparse(self.path).path
+            if path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                return
+            if path.startswith("/sub/"):
+                self._serve_sub(cfg, head_only=True)
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_GET(self):
             cfg = load_env(HUB_ENV)
             parsed = urlparse(self.path)
@@ -3835,22 +3913,7 @@ def make_handler(cfg_ref: dict):
                 return
 
             if path.startswith("/sub/"):
-                req_token = path[len("/sub/"):].strip("/")
-                expected = cfg.get("HUB_SUB_TOKEN", "")
-                if not expected or not hmac.compare_digest(req_token, expected):
-                    self._send_json(403, {"ok": False, "error": "forbidden"})
-                    return
-                if not MERGED_YAML.is_file():
-                    merge_all(cfg)
-                data = MERGED_YAML.read_bytes()
-                sub_name = re.sub(r"[^A-Za-z0-9._-]", "", cfg.get("HUB_SUB_NAME", "Q-PLUS.yaml")) or "Q-PLUS.yaml"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/yaml; charset=utf-8")
-                self.send_header("Content-Disposition", f"attachment; filename={sub_name}")
-                self.send_header("Profile-Update-Interval", "6")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self._serve_sub(cfg, head_only=False)
                 return
 
             if path == "/api/nodes":
@@ -4350,6 +4413,8 @@ HUB_BIND=$hub_bind
 HUB_PORT=$hub_port
 HUB_PUSH_TOKEN=$push_tok
 HUB_SUB_TOKEN=$sub_tok
+HUB_SUB_NAME=Q-PLUS.yaml
+HUB_SUB_INTERVAL=1
 HUB_RULE_PROFILE=$rule_prof
 HUB_RULE_CDN=$rule_cdn
 HUB_INCLUDE_LOCAL=$inc_local
