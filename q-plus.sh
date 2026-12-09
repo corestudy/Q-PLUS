@@ -3327,6 +3327,7 @@ def load_env(path: Path) -> dict:
         "HUB_RULE_PROFILE": "meta-mrs",
         "HUB_RULE_CDN": "",
         "HUB_INCLUDE_LOCAL": "1",
+        "HUB_SUB_NAME": "Q-PLUS.yaml",
         "HUB_TLS_CERT": "",
         "HUB_TLS_KEY": "",
     }
@@ -3842,9 +3843,10 @@ def make_handler(cfg_ref: dict):
                 if not MERGED_YAML.is_file():
                     merge_all(cfg)
                 data = MERGED_YAML.read_bytes()
+                sub_name = re.sub(r"[^A-Za-z0-9._-]", "", cfg.get("HUB_SUB_NAME", "Q-PLUS.yaml")) or "Q-PLUS.yaml"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/yaml; charset=utf-8")
-                self.send_header("Content-Disposition", 'attachment; filename="Q-PLUS-Merged.yaml"')
+                self.send_header("Content-Disposition", f"attachment; filename={sub_name}")
                 self.send_header("Profile-Update-Interval", "6")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -4383,9 +4385,14 @@ EOF
 }
 
 hub_merge_now() { # hub_merge_now [quiet]
-    local mode=${1:-verbose}
+    local mode=${1:-verbose} old_hash="" new_hash=""
     [ -f "$HUB_ENV" ] || { [ "$mode" != quiet ] && red "本机尚未初始化汇总中心"; return 1; }
-    [ -f "$HUB_SCRIPT" ] || ensure_hub_script
+    [ -f "$HUB_SCRIPT" ] && command -v sha256sum >/dev/null 2>&1 && old_hash=$(sha256sum "$HUB_SCRIPT" | awk '{print $1}')
+    ensure_hub_script
+    command -v sha256sum >/dev/null 2>&1 && new_hash=$(sha256sum "$HUB_SCRIPT" | awk '{print $1}')
+    if [ -n "$old_hash" ] && [ "$old_hash" != "$new_hash" ] && svc_is_active q-plus-hub; then
+        svc_restart q-plus-hub >/dev/null 2>&1 || true
+    fi
     local out
     out=$(python3 "$HUB_SCRIPT" merge 2>&1) || {
         [ "$mode" != quiet ] && red "合并 YAML 失败: $out"
