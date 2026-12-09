@@ -76,12 +76,13 @@ DOW_NAMES=(Sun Mon Tue Wed Thu Fri Sat)
 DOW_CN=(日 一 二 三 四 五 六)
 BACKUP_DIR=/root/q-plus-backups
 
-# ----------------------------- 输出/交互 (适配深色与浅色终端) ---------------
+# ----------------------------- 输出/交互 (深浅终端自适应设计系统) -----------
 C_RST='\033[0m'
 C_BOLD='\033[1m'
 C_DIM='\033[2m'
+C_BRAND='\033[1;36m'
+C_RULE='\033[0;36m'
 C_BLUE='\033[1;34m'
-C_FRAME='\033[0;34m'
 C_CYAN='\033[1;36m'
 C_GREEN='\033[1;32m'
 C_YELLOW='\033[1;33m'
@@ -93,22 +94,155 @@ yellow()  { printf '\033[1;33m%s\033[0m\n' "$*"; }
 purple()  { printf '\033[1;35m%s\033[0m\n' "$*"; }
 skyblue() { printf '\033[1;36m%s\033[0m\n' "$*"; }
 
-# 单列左侧树形卡片组件 (不依赖等宽 CJK 字体, 深浅背景均清晰)
-ui_top()   { printf " ${C_FRAME}┌─${C_RST} ${C_BLUE}%s${C_RST} ${C_DIM}%s${C_RST}\n" "$1" "${2:-}"; }
-ui_grp()   { printf " ${C_FRAME}│${C_RST}\n ${C_FRAME}├─${C_RST} ${C_BLUE}%s${C_RST} ${C_DIM}%s${C_RST}\n" "$1" "${2:-}"; }
-ui_end()   { printf " ${C_FRAME}└────────────────────────────────────────────────────────${C_RST}\n"; }
-ui_opt() { # ui_opt 编号 标题 [说明] [danger|muted]
-    local n=$1 title=$2 desc=${3:-} style=${4:-} nc=$C_CYAN tc=$C_RST
-    case $style in
-        danger) nc=$C_RED; tc=$C_RED ;;
-        muted)  nc=$C_DIM; tc=$C_DIM ;;
-    esac
-    printf " ${C_FRAME}│${C_RST}  ${nc}%2s.${C_RST} ${tc}%s${C_RST}" "$n" "$title"
-    [ -n "$desc" ] && printf "  ${C_DIM}— %s${C_RST}" "$desc"
+# ---- 响应式终端版面引擎 (纯 Bash CJK 显示宽度对齐, 零外部依赖) -------------
+UI_UTF8=0
+[ "$(printf '%d' "'中" 2>/dev/null)" = "20013" ] && UI_UTF8=1
+UI_PANEL_W=76
+UI_TWO_COL=1
+UI_COL_W=37
+UI_W=0
+
+ui_init_layout() {
+    local cols=80
+    if [ -t 1 ] && command -v tput >/dev/null 2>&1; then
+        cols=$(tput cols 2>/dev/null || echo 80)
+    elif [ -n "${COLUMNS:-}" ]; then
+        cols=$COLUMNS
+    fi
+    [[ $cols =~ ^[0-9]+$ ]] || cols=80
+    if [ "$cols" -ge 78 ]; then
+        UI_PANEL_W=76; UI_TWO_COL=1; UI_COL_W=37
+    else
+        UI_PANEL_W=56; UI_TWO_COL=0; UI_COL_W=54
+    fi
+}
+
+# 计算纯文本终端显示宽度 -> 写入全局变量 UI_W (避免子 Shell 开销)
+ui_measure() {
+    local s=$1 i ch cp w=0 len=${#1}
+    for ((i = 0; i < len; i++)); do
+        ch=${s:i:1}
+        printf -v cp '%d' "'$ch" 2>/dev/null || cp=63
+        if [ "$UI_UTF8" -eq 1 ]; then
+            if [ "$cp" -ge 11904 ]; then w=$((w + 2)); else w=$((w + 1)); fi
+        else
+            if [ "$cp" -ge 224 ]; then w=$((w + 2))
+            elif [ "$cp" -ge 192 ] || [ "$cp" -lt 128 ]; then w=$((w + 1))
+            fi
+        fi
+    done
+    UI_W=$w
+}
+
+ui_spaces() {
+    local n=$1
+    [ "$n" -gt 0 ] && printf "%${n}s" ""
+}
+
+ui_pad_str() { # ui_pad_str TEXT TARGET_WIDTH (纯文本按终端显示宽度右补空格)
+    local s=$1 tw=$2
+    ui_measure "$s"
+    printf '%s' "$s"
+    ui_spaces $((tw - UI_W))
+}
+
+ui_hr() { # ui_hr [heavy|light]
+    local style=${1:-heavy} ch='━' col=$C_RULE out="" i
+    [ "$style" = light ] && { ch='─'; col=$C_DIM; }
+    for ((i = 0; i < UI_PANEL_W; i++)); do out+=$ch; done
+    printf " ${col}%s${C_RST}\n" "$out"
+}
+
+ui_banner() { # ui_banner LEFT_TITLE [RIGHT_HINT_PLAIN] [RIGHT_HINT_STYLED]
+    local title=$1 rplain=${2:-} rstyled=${3:-} tw rw gap
+    ui_init_layout
+    ui_hr heavy
+    ui_measure "$title"; tw=$UI_W
+    if [ -n "$rplain" ]; then
+        ui_measure "$rplain"; rw=$UI_W
+        gap=$((UI_PANEL_W - 2 - tw - rw))
+        [ "$gap" -lt 2 ] && gap=2
+        printf "  ${C_BRAND}%s${C_RST}" "$title"
+        ui_spaces "$gap"
+        printf "%b\n" "${rstyled:-${C_DIM}${rplain}${C_RST}}"
+    else
+        printf "  ${C_BRAND}%s${C_RST}\n" "$title"
+    fi
+    ui_hr heavy
+}
+
+ui_sec() { # ui_sec 标题 [副标题]
+    printf " ${C_CYAN}▸${C_RST} ${C_BOLD}${C_BLUE}%s${C_RST}" "$1"
+    [ -n "${2:-}" ] && printf " ${C_DIM}(%s)${C_RST}" "$2"
     printf '\n'
 }
+
+ui_item_print() { # ui_item_print NUM LABEL [STYLE]
+    local n=$1 label=$2 style=${3:-}
+    case $style in
+        accent) printf "${C_GREEN}[%2s]${C_RST} ${C_BOLD}${C_GREEN}%s${C_RST}" "$n" "$label" ;;
+        danger) printf "${C_RED}[%2s]${C_RST} ${C_RED}%s${C_RST}" "$n" "$label" ;;
+        muted)  printf "${C_DIM}[%2s] %s${C_RST}" "$n" "$label" ;;
+        *)      printf "${C_CYAN}[%2s]${C_RST} %s" "$n" "$label" ;;
+    esac
+}
+
+# 响应式双列菜单行: 宽终端 (>=78列) 双列精确对齐, 窄终端自动单列堆叠
+ui_row2() { # ui_row2 N1 L1 S1 [N2 L2 S2]
+    local n1=$1 l1=$2 s1=$3 n2=${4:-} l2=${5:-} s2=${6:-} pad
+    if [ "$UI_TWO_COL" -eq 1 ] && [ -n "$n2" ]; then
+        ui_measure "$l1"
+        pad=$((UI_COL_W - 5 - UI_W))
+        [ "$pad" -lt 2 ] && pad=2
+        printf "   "
+        ui_item_print "$n1" "$l1" "$s1"
+        ui_spaces "$pad"
+        ui_item_print "$n2" "$l2" "$s2"
+        printf '\n'
+    else
+        printf "   "
+        ui_item_print "$n1" "$l1" "$s1"
+        printf '\n'
+        if [ -n "$n2" ]; then
+            printf "   "
+            ui_item_print "$n2" "$l2" "$s2"
+            printf '\n'
+        fi
+    fi
+}
+
+ui_row1() { # ui_row1 NUM LABEL [DESC] [STYLE] [LABEL_WIDTH]
+    local n=$1 label=$2 desc=${3:-} style=${4:-} lw=${5:-0}
+    printf "   "
+    ui_item_print "$n" "$label" "$style"
+    if [ -n "$desc" ]; then
+        if [ "$lw" -gt 0 ]; then
+            ui_measure "$label"
+            ui_spaces $((lw - UI_W))
+        fi
+        printf "  ${C_DIM}— %s${C_RST}" "$desc"
+    fi
+    printf '\n'
+}
+
+# 紧凑资源占用条 (0-100%, 自动语义着色)
+ui_bar() { # ui_bar PCT [WIDTH]
+    local pct=${1:-0} width=${2:-8} filled empty col=$C_GREEN bar="" i
+    [ "$pct" -lt 0 ] && pct=0
+    [ "$pct" -gt 100 ] && pct=100
+    filled=$(( (pct * width + 50) / 100 ))
+    empty=$((width - filled))
+    if [ "$pct" -ge 85 ]; then col=$C_RED
+    elif [ "$pct" -ge 70 ]; then col=$C_YELLOW; fi
+    for ((i = 0; i < filled; i++)); do bar+="█"; done
+    printf "${col}%s${C_RST}" "$bar"
+    bar=""
+    for ((i = 0; i < empty; i++)); do bar+="░"; done
+    printf "${C_DIM}%s${C_RST} %s%%" "$bar" "$pct"
+}
+
 ui_dot_on()  { printf "${C_GREEN}●${C_RST}"; }
-ui_dot_off() { printf "${C_YELLOW}○${C_RST}"; }
+ui_dot_off() { printf "${C_YELLOW}▲${C_RST}"; }
 ui_dot_dim() { printf "${C_DIM}○${C_RST}"; }
 
 ask_yn() { # ask_yn "提示 [Y/n]" 默认(y|n)
@@ -2452,20 +2586,20 @@ uninstall_teleproxy() {
 quick_deploy_all() {
     clear
     AUTO_NEED_REBOOT=0
-    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS 一键全套部署${C_RST}  ${C_DIM}(7 → 2 → 6 → 10 → 15 → 16 → 18 → 19)${C_RST}\n"
-    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
-    echo "即将自动执行以下 8 项任务 (全程免重复交互, 使用推荐默认配置):"
-    echo "  [1/8] 菜单  7 — 立即升级系统软件并应用补丁 (若含内核更新将在最后提示重启)"
-    echo "  [2/8] 菜单  2 — 安装 sing-box (VLESS-Reality / Hysteria2 / TUIC, 小内存自动建 Swap)"
-    echo "  [3/8] 菜单  6 — 开启系统每日自动打补丁 (每日北京时间 07:00, 内核更新后自动重启)"
-    echo "  [4/8] 菜单 10 — 开启每周日 ${UPDATE_TIME:-07:00} (北京时间) 代理软件自动更新"
-    echo "  [5/8] 菜单 15 — 安装 AdGuardHome (127.0.0.1:5353) 并接入 sing-box + 看门狗"
-    echo "  [6/8] 菜单 16 — 订阅并自检去广告规则 (adblockdns + anti-AD, 查询日志 24 小时)"
-    echo "  [7/8] 菜单 18 — 部署 Teleproxy Telegram 代理 (Fake-TLS: www.cloudflare.com)"
-    echo "  [8/8] 菜单 19 — 开启每周日 ${TP_UPDATE_TIME:-07:00} (北京时间) Teleproxy 独立自动更新"
+    ui_banner "Q-PLUS  ·  一键全套部署" "7 → 2 → 6 → 10 → 15 → 16 → 18 → 19"
     echo
-    ask_yn "确认开始一键全套部署? [Y/n]" y || return 0
+    echo " 即将自动执行以下 8 项任务 (全程免重复交互, 使用推荐默认配置):"
+    printf "   ${C_CYAN}[1/8]${C_RST} 菜单  7  — 立即升级系统软件并应用补丁 ${C_DIM}(含内核更新则在最后提示重启)${C_RST}\n"
+    printf "   ${C_CYAN}[2/8]${C_RST} 菜单  2  — 安装 sing-box ${C_DIM}(VLESS-Reality / Hysteria2 / TUIC, 小内存自动建 Swap)${C_RST}\n"
+    printf "   ${C_CYAN}[3/8]${C_RST} 菜单  6  — 开启系统每日自动打补丁 ${C_DIM}(北京时间 07:00, 内核更新自动重启)${C_RST}\n"
+    printf "   ${C_CYAN}[4/8]${C_RST} 菜单 10  — 开启每周日 ${UPDATE_TIME:-07:00} (北京时间) 代理软件自动更新\n"
+    printf "   ${C_CYAN}[5/8]${C_RST} 菜单 15  — 安装 AdGuardHome ${C_DIM}(127.0.0.1:5353, 接入 sing-box + 看门狗)${C_RST}\n"
+    printf "   ${C_CYAN}[6/8]${C_RST} 菜单 16  — 订阅并自检去广告规则 ${C_DIM}(adblockdns + anti-AD, 日志保留 24h)${C_RST}\n"
+    printf "   ${C_CYAN}[7/8]${C_RST} 菜单 18  — 部署 Teleproxy Telegram 代理 ${C_DIM}(Fake-TLS: www.cloudflare.com)${C_RST}\n"
+    printf "   ${C_CYAN}[8/8]${C_RST} 菜单 19  — 开启每周日 ${TP_UPDATE_TIME:-07:00} (北京时间) Teleproxy 独立自动更新\n"
+    echo
+    ui_hr light
+    ask_yn " 确认开始一键全套部署? [Y/n]" y || return 0
 
     local steps=() status=()
     run_deploy_step() {
@@ -2490,9 +2624,7 @@ quick_deploy_all() {
     run_deploy_step "[8/8] 菜单 19 · 开启 Teleproxy 自动更新"      enable_teleproxy_autoupdate auto
 
     echo
-    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}一键全套部署结果汇总${C_RST}\n"
-    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
+    ui_banner "一键全套部署结果汇总"
     local idx
     for ((idx = 0; idx < ${#steps[@]}; idx++)); do
         if [ "${status[$idx]}" = "OK" ]; then
@@ -2549,9 +2681,21 @@ show_required_ports() { # show_required_ports [brief]
         esac
     }
 
-    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}当前需开放的端口与协议${C_RST}  ${C_DIM}(云安全组 / 防火墙放行参考)${C_RST}\n"
-    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
+    port_row() { # port_row PORT PROTO SVC_LABEL STATE_PROTO BADGE_COLOR BADGE_TEXT [DIM]
+        local pt=$1 pr=$2 svc=$3 spr=$4 bc=$5 bt=$6 isdim=${7:-0}
+        if [ "$isdim" -eq 1 ]; then
+            printf "  ${C_DIM}%-6s  %-7s  %s${C_RST}  %b  ${bc}%s${C_RST}\n" \
+                "$pt" "$pr" "$(ui_pad_str "$svc" 26)" "$(port_state_badge "$pt" "$spr")" "$bt"
+        else
+            printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %s  %b  ${bc}%s${C_RST}\n" \
+                "$pt" "$pr" "$(ui_pad_str "$svc" 26)" "$(port_state_badge "$pt" "$spr")" "$bt"
+        fi
+    }
+
+    ui_banner "当前需开放的端口与协议" "云安全组 / 防火墙放行参考"
+    printf "  ${C_DIM}%s  %s  %s  %s  %s${C_RST}\n" \
+        "$(ui_pad_str "端口" 6)" "$(ui_pad_str "协议" 7)" "$(ui_pad_str "服务" 26)" "$(ui_pad_str "状态" 8)" "放行建议"
+    ui_hr light
 
     # 1. sing-box 入站端口
     if [ -f "$CONF_DIR/inbounds.json" ]; then
@@ -2563,8 +2707,7 @@ show_required_ports() { # show_required_ports [brief]
                     shadowsocks|mixed|socks|http) proto_txt="TCP/UDP"; req_rules+=("${pport}/tcp" "${pport}/udp") ;;
                     *) proto_txt="TCP"; req_rules+=("${pport}/tcp") ;;
                 esac
-                printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_GREEN}[必须放行]${C_RST}\n" \
-                    "$pport" "$proto_txt" "sing-box (${tag:-$ptype})" "$(port_state_badge "$pport" "${proto_txt,,}")"
+                port_row "$pport" "$proto_txt" "sing-box (${tag:-$ptype})" "${proto_txt,,}" "$C_GREEN" "[必须放行]" 0
                 rows=$((rows + 1))
             done < <(jq -r '.inbounds[]? | [(.tag // .type // "inbound"), (.type // "tcp"), (.listen_port // empty | tostring)] | @tsv' "$CONF_DIR/inbounds.json" 2>/dev/null)
         else
@@ -2575,8 +2718,7 @@ show_required_ports() { # show_required_ports [brief]
                     shadowsocks|mixed|socks|http) proto_txt="TCP/UDP"; req_rules+=("${pport}/tcp" "${pport}/udp") ;;
                     *) proto_txt="TCP"; req_rules+=("${pport}/tcp") ;;
                 esac
-                printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_GREEN}[必须放行]${C_RST}\n" \
-                    "$pport" "$proto_txt" "sing-box (${tag:-$ptype})" "$(port_state_badge "$pport" "${proto_txt,,}")"
+                port_row "$pport" "$proto_txt" "sing-box (${tag:-$ptype})" "${proto_txt,,}" "$C_GREEN" "[必须放行]" 0
                 rows=$((rows + 1))
             done < <(awk '
                 /"type"[[:space:]]*:/ { s=$0; sub(/.*"type"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*/, "", s); t=s }
@@ -2593,13 +2735,11 @@ show_required_ports() { # show_required_ports [brief]
         tp_sp=$(awk -F= '/^TP_STATS_PORT=/{print $2}' "$TP_ENV" 2>/dev/null)
         if [ -n "$tp_p" ]; then
             req_rules+=("${tp_p}/tcp")
-            printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_GREEN}[必须放行]${C_RST}\n" \
-                "$tp_p" "TCP" "Teleproxy (MTProto)" "$(port_state_badge "$tp_p" tcp)"
+            port_row "$tp_p" "TCP" "Teleproxy (MTProto)" "tcp" "$C_GREEN" "[必须放行]" 0
             rows=$((rows + 1))
         fi
         if [ -n "$tp_sp" ]; then
-            printf "  ${C_DIM}%-6s  %-7s  %-26s${C_RST}  %b  ${C_DIM}[仅本机, 勿开放公网]${C_RST}\n" \
-                "$tp_sp" "TCP" "Teleproxy (本地统计)" "$(port_state_badge "$tp_sp" tcp)"
+            port_row "$tp_sp" "TCP" "Teleproxy (本地统计)" "tcp" "$C_DIM" "[仅本机, 勿开放公网]" 1
             rows=$((rows + 1))
         fi
     fi
@@ -2615,10 +2755,8 @@ show_required_ports() { # show_required_ports [brief]
             [ -n "$yd" ] && agh_dp=$yd
         fi
         opt_rules+=("${agh_wp}/tcp")
-        printf "  ${C_CYAN}%-6s${C_RST}  ${C_BOLD}%-7s${C_RST}  %-26s  %b  ${C_YELLOW}[按需放行, 建议SSH隧道]${C_RST}\n" \
-            "$agh_wp" "TCP" "AdGuardHome (Web 面板)" "$(port_state_badge "$agh_wp" tcp)"
-        printf "  ${C_DIM}%-6s  %-7s  %-26s${C_RST}  %b  ${C_DIM}[仅本机, 勿开放公网]${C_RST}\n" \
-            "$agh_dp" "TCP/UDP" "AdGuardHome (本地 DNS)" "$(port_state_badge "$agh_dp" tcp/udp)"
+        port_row "$agh_wp" "TCP" "AdGuardHome (Web 面板)" "tcp" "$C_YELLOW" "[按需放行, 建议SSH隧道]" 0
+        port_row "$agh_dp" "TCP/UDP" "AdGuardHome (本地 DNS)" "tcp/udp" "$C_DIM" "[仅本机, 勿开放公网]" 1
         rows=$((rows + 1))
     fi
 
@@ -2666,24 +2804,19 @@ follow_log() {
 view_logs() {
     while true; do
         clear
-        printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-        printf " ${C_FRAME}│${C_RST}  ${C_BOLD}运行与更新日志查看${C_RST}  ${C_DIM}(输入 0 返回主菜单)${C_RST}\n"
-        printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n\n"
-        ui_top "服务运行日志"
-        ui_opt 1 "sing-box 运行日志"       "最近 80 行 + systemd 异常记录"
-        ui_opt 2 "sing-box 实时日志"       "实时滚动, 按 Ctrl+C 返回"
-        ui_opt 3 "AdGuardHome 服务日志"    "最近 80 行"
-        ui_opt 4 "Teleproxy 容器日志"      "docker logs 最近 80 行"
-        ui_grp "维护与安全日志"
-        ui_opt 5 "软件每周自动更新日志"    "$UPD_LOG"
-        ui_opt 6 "DNS 看门狗切换日志"      "$DNS_LOG"
-        ui_opt 7 "系统安全补丁自动安装日志"
-        ui_opt 8 "系统漏洞 / 安全更新报告" "$VULN_LOG"
-        ui_grp "返回"
-        ui_opt 0 "返回主菜单" "" "muted"
-        ui_end
+        ui_banner "Q-PLUS  ·  运行与更新日志中心" "输入 0 返回主菜单"
         echo
-        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请选择日志 [0-8]: ")" lc
+        ui_sec "服务运行日志" "最近 80 行"
+        ui_row2 1 "sing-box 运行日志 (+systemd)" "" 2 "sing-box 实时滚动日志 (Ctrl+C)" ""
+        ui_row2 3 "AdGuardHome 服务日志" ""          4 "Teleproxy 容器日志 (docker)" ""
+        echo
+        ui_sec "维护与安全日志"
+        ui_row2 5 "软件每周自动更新日志" ""          6 "DNS 看门狗切换日志" ""
+        ui_row2 7 "系统安全补丁自动安装日志" ""      8 "系统漏洞 / 安全更新报告" ""
+        echo
+        ui_row1 0 "返回主菜单" "" "muted"
+        ui_hr light
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-8]: ")" lc
         echo
         case $lc in
             1)
@@ -2834,9 +2967,17 @@ do_restore() {
 }
 
 backup_menu() {
-    local c
-    echo "1. 立即备份配置   2. 从备份恢复   3. 删除历史配置备份   0. 返回"
-    read -rp "请选择: " c
+    local c bk_cnt=0
+    [ -d "$BACKUP_DIR" ] && bk_cnt=$(find "$BACKUP_DIR" -maxdepth 1 -name 'q-plus-*.tar.gz' 2>/dev/null | wc -l)
+    ui_banner "配置备份与恢复" "当前已有 ${bk_cnt} 份备份"
+    echo
+    ui_row1 1 "立即备份配置" "打包 sing-box / AGH / Teleproxy 配置至 $BACKUP_DIR" "accent" 12
+    ui_row1 2 "从备份恢复"   "选择历史备份覆盖配置并重启相关服务" "" 12
+    ui_row1 3 "删除历史备份" "清理单份、仅留最新 1 份或清空备份目录" "danger" 12
+    ui_row1 0 "返回主菜单"   "" "muted"
+    ui_hr light
+    read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-3]: ")" c
+    echo
     case $c in 1) do_backup ;; 2) do_restore ;; 3) delete_backups_interactive ;; *) return 0 ;; esac
 }
 
@@ -2970,20 +3111,17 @@ cleanup_menu() {
         [ -z "$j_sz" ] && j_sz="未知"
     fi
 
-    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}删除备份与清理缓存${C_RST}  ${C_DIM}(当前根分区剩余: %s)${C_RST}\n" "$(get_disk_avail)"
-    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
-    echo "  • 配置备份 ($BACKUP_DIR): ${bk_cnt} 份 (${bk_sz})"
-    echo "  • 升级旧备份 (.bak 文件): ${#bak_list[@]} 个 (${bak_sz})"
-    echo "  • systemd 历史日志占用  : ${j_sz}"
-    echo
-    echo "  1. 一键安全清理  — 保留最新 1 份配置备份, 清理其余旧备份 + 系统包缓存 + Docker 悬空镜像 + 压缩日志 (推荐)"
-    echo "  2. 仅清理缓存    — 保留全部配置备份, 仅清理 .bak 旧备份、包缓存、Docker 悬空镜像与旧日志"
-    echo "  3. 删除配置备份  — 查看并选择删除单份、仅留 1 份或清空 $BACKUP_DIR"
-    echo "  4. 深度清空      — 删除全部配置备份 + 全部缓存、.bak、Docker 悬空镜像与旧日志"
-    echo "  0. 返回"
-    echo
-    read -rp "请选择 [0-4]: " c
+    ui_banner "删除备份与清理缓存" "根分区剩余: $(get_disk_avail)"
+    printf "  ${C_DIM}配置备份${C_RST}  %s 份 (%s)  ${C_DIM}·${C_RST}  %s\n" "${bk_cnt}" "${bk_sz}" "$BACKUP_DIR"
+    printf "  ${C_DIM}旧版残留${C_RST}  %s 个 .bak 文件 (%s)  ${C_DIM}·${C_RST}  ${C_DIM}systemd 日志${C_RST} %s\n" "${#bak_list[@]}" "${bak_sz}" "${j_sz}"
+    ui_hr light
+    ui_row1 1 "一键安全清理" "留最新 1 份备份, 清旧备份 + 包缓存 + Docker 悬空镜像 + 压日志" "accent" 12
+    ui_row1 2 "仅清理缓存"   "保留全部配置备份, 仅清 .bak / 包缓存 / Docker 悬空镜像 / 旧日志" "" 12
+    ui_row1 3 "删除配置备份" "查看并按需删除单份、仅留 1 份或清空 $BACKUP_DIR" "" 12
+    ui_row1 4 "深度清空"     "删除全部配置备份 + 全部缓存、.bak、Docker 悬空镜像与旧日志" "danger" 12
+    ui_row1 0 "返回主菜单"   "" "muted"
+    ui_hr light
+    read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-4]: ")" c
     echo
     case $c in
         1) clean_caches_and_baks keep1 ;;
@@ -3085,8 +3223,13 @@ get_disk_avail() {
 
 show_status() {
     load_state
-    local mem_t mem_a sw_t dsk os_st sb_s agh_s tp_s upd_s tp_upd_s
+    ui_init_layout
+    local mem_t mem_a mem_pct=0 sw_t dsk tz os_st sb_s agh_s tp_s upd_s tp_upd_s
     mem_t=$(get_mem_mb); mem_a=$(get_mem_avail_mb); sw_t=$(get_swap_mb); dsk=$(get_disk_avail)
+    if [ "$mem_t" -gt 0 ]; then
+        mem_pct=$(( (mem_t - mem_a) * 100 / mem_t ))
+    fi
+    tz=$(date +%Z 2>/dev/null || echo UTC)
 
     if [ -x "$SB_BIN" ]; then
         local sb_v sb_dns
@@ -3098,7 +3241,7 @@ show_status() {
     fi
 
     if [ -d "$AGH_DIR" ]; then
-        agh_s="$(svc_is_active AdGuardHome && ui_dot_on || ui_dot_off) AGH ${C_DIM}:${AGH_DNS_PORT}${C_RST}"
+        agh_s="$(svc_is_active AdGuardHome && ui_dot_on || ui_dot_off) AGH ${C_DIM}:${AGH_DNS_PORT}/:${AGH_WEB_PORT}${C_RST}"
     else
         agh_s="$(ui_dot_dim) ${C_DIM}AGH 未装${C_RST}"
     fi
@@ -3114,31 +3257,38 @@ show_status() {
 
     os_st=$(os_autoupdate_status)
     if [[ $os_st == 已启用* ]]; then
-        os_st="$(ui_dot_on) 系统补丁"
+        os_st="$(ui_dot_on) 补丁 ${C_DIM}每日07:00${C_RST}"
     else
-        os_st="$(ui_dot_dim) ${C_DIM}系统补丁未启${C_RST}"
+        os_st="$(ui_dot_dim) ${C_DIM}补丁 未启${C_RST}"
     fi
 
     if sw_autoupdate_enabled; then
-        upd_s="$(ui_dot_on) 软件周更 ${C_DIM}(周日 ${UPDATE_TIME:-07:00} 北京)${C_RST}"
+        upd_s="$(ui_dot_on) 周更 ${C_DIM}周日${UPDATE_TIME:-07:00}${C_RST}"
     else
-        upd_s="$(ui_dot_dim) ${C_DIM}软件周更未启${C_RST}"
+        upd_s="$(ui_dot_dim) ${C_DIM}周更 未启${C_RST}"
     fi
 
     if tp_autoupdate_enabled; then
-        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}(周日 ${TP_UPDATE_TIME:-07:00} 北京)${C_RST}"
+        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}周日${TP_UPDATE_TIME:-07:00}${C_RST}"
     else
-        tp_upd_s="$(ui_dot_dim) ${C_DIM}TP自更未启${C_RST}"
+        tp_upd_s="$(ui_dot_dim) ${C_DIM}TP自更 未启${C_RST}"
     fi
 
-    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}Q-PLUS${C_RST} ${C_DIM}·${C_RST} 代理与安全维护面板         ${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}\n"
-    printf " ${C_FRAME}├────────────────────────────────────────────────────────${C_RST}\n"
-    printf " ${C_FRAME}│${C_RST}  ${C_DIM}系统${C_RST}  %s ${C_DIM}(%s · %s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS"
-    printf " ${C_FRAME}│${C_RST}  ${C_DIM}资源${C_RST}  内存 %sM ${C_DIM}(余 %sM)${C_RST} ${C_DIM}·${C_RST} Swap %sM ${C_DIM}·${C_RST} 磁盘余 %s\n" "$mem_t" "$mem_a" "$sw_t" "$dsk"
-    printf " ${C_FRAME}│${C_RST}  ${C_DIM}服务${C_RST}  %b  ${C_DIM}│${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$sb_s" "$agh_s" "$tp_s"
-    printf " ${C_FRAME}│${C_RST}  ${C_DIM}定时${C_RST}  %b  ${C_DIM}│${C_RST}  %b  ${C_DIM}│${C_RST}  %b\n" "$os_st" "$upd_s" "$tp_upd_s"
-    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
+    ui_banner "Q-PLUS  ·  VPS 代理与安全运维面板" "快捷键: q / Q" "${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}"
+    printf "  ${C_DIM}系统环境${C_RST}  %s ${C_DIM}(%s · %s · %s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS" "$tz"
+    printf "  ${C_DIM}资源状态${C_RST}  内存 %sM${C_DIM}(余%sM)${C_RST} %b  ${C_DIM}·${C_RST}  Swap %sM  ${C_DIM}·${C_RST}  磁盘余 %s\n" \
+        "$mem_t" "$mem_a" "$(ui_bar "$mem_pct" 8)" "$sw_t" "$dsk"
+    ui_hr light
+    if [ "$UI_TWO_COL" -eq 1 ]; then
+        printf "  ${C_DIM}核心服务${C_RST}  %b ${C_DIM}│${C_RST} %b ${C_DIM}│${C_RST} %b\n" "$sb_s" "$agh_s" "$tp_s"
+        printf "  ${C_DIM}定时维护${C_RST}  %b ${C_DIM}│${C_RST} %b ${C_DIM}│${C_RST} %b ${C_DIM}(北京)${C_RST}\n" "$os_st" "$upd_s" "$tp_upd_s"
+    else
+        printf "  ${C_DIM}核心服务${C_RST}  %b  %b\n" "$sb_s" "$agh_s"
+        printf "            %b\n" "$tp_s"
+        printf "  ${C_DIM}定时维护${C_RST}  %b  %b\n" "$os_st" "$upd_s"
+        printf "            %b ${C_DIM}(北京时间)${C_RST}\n" "$tp_upd_s"
+    fi
+    ui_hr heavy
 }
 
 main_menu() {
@@ -3146,49 +3296,49 @@ main_menu() {
         clear
         show_status
         echo
-        ui_top "一键全套部署" "(推荐新机直接选择)"
-        ui_opt 1  "一键全套部署"             "先升级系统, 再部署 2 → 6 → 10 → 15 → 16 → 18 → 19"
-
-        ui_grp "代理节点" "(sing-box)"
-        ui_opt 2  "安装 sing-box"            "VLESS-Reality / Hysteria2 / TUIC"
-        ui_opt 3  "彻底卸载 sing-box"        "删除程序、配置、证书及全部日志" "danger"
-        ui_opt 4  "查看节点链接"             "显示已保存的 sing-box 链接"
-        ui_opt 5  "重置 UUID 与端口"         "重新生成节点凭据, 旧链接立即失效"
-
-        ui_grp "系统安全与小机器优化" "(${PKG_MGR})"
-        ui_opt 6  "开启系统自动打补丁"       "每日北京时间 07:00 安全更新, 内核更新自动重启"
-        ui_opt 7  "立即升级系统软件"         "升级软件包并重启受影响服务"
-        ui_opt 8  "扫描系统漏洞 / 安全更新"  "Debian 用 debsecan, 其余查安全源"
-        ui_opt 9  "自动配置 Swap 交换空间"   "按内存自动计算, 上限 2G"
-
-        ui_grp "软件与脚本更新" "(sing-box / AdGuardHome / Teleproxy / Q-PLUS)"
-        ui_opt 10 "开启/修改每周自动更新时间" "按北京时间, 回车默认 07:00 (可按组件开关)"
-        ui_opt 11 "关闭每周自动更新"
-        ui_opt 12 "立即更新 sing-box 内核"
-        ui_opt 13 "立即更新 AdGuardHome"
-        ui_opt 14 "更新 Q-PLUS 脚本"         "从 GitHub 拉取最新版并重载面板"
-
-        ui_grp "去广告 DNS" "(AdGuardHome · adblockdns + anti-AD)"
-        ui_opt 15 "安装并接入 sing-box"      "监听 127.0.0.1:5353 + 自检 + 看门狗"
-        ui_opt 16 "订阅 / 校验去广告规则"    "切换标准 / 轻量模式并重新校验"
-        ui_opt 17 "卸载 AdGuardHome"         "自动切回系统 DNS" "danger"
-
-        ui_grp "Telegram 代理" "(Teleproxy Docker · Fake-TLS)"
-        ui_opt 18 "部署 Teleproxy"           "Direct-to-DC + Fake-TLS 伪装"
-        ui_opt 19 "开启/管理 Teleproxy 自动更新" "按北京时间, 回车默认 07:00"
-        ui_opt 20 "查看连接链接与二维码"
-        ui_opt 21 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
-        ui_opt 22 "卸载 Teleproxy"           "删除容器与配置" "danger"
-
-        ui_grp "诊断、备份、清理与退出"
-        ui_opt 23 "查看需开放的端口与协议"   "列出 TCP/UDP 端口、监听状态与放行汇总"
-        ui_opt 24 "配置备份与恢复"           "sing-box / AdGuardHome / Teleproxy 配置"
-        ui_opt 25 "删除备份与清理缓存"       "清理旧备份、包缓存、Docker 悬空镜像与旧日志"
-        ui_opt 26 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
-        ui_opt 0  "退出面板"                 "" "muted"
-        ui_end
+        printf " ${C_GREEN}★${C_RST} ${C_BOLD}${C_GREEN}快速部署${C_RST}  "
+        ui_item_print 1 "一键全套部署" "accent"
+        if [ "$UI_TWO_COL" -eq 1 ]; then
+            printf " ${C_DIM}(升级系统 → sing-box → 补丁 → 周更 → AGH → Teleproxy)${C_RST}\n"
+        else
+            printf "\n             ${C_DIM}(升级系统 → sing-box → 补丁 → AGH → Teleproxy)${C_RST}\n"
+        fi
         echo
-        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-26]: ")" choice
+        ui_sec "代理节点" "sing-box · VLESS-Reality / Hysteria2 / TUIC"
+        ui_row2 2  "安装 sing-box" ""                  3  "彻底卸载 sing-box (含日志)" "danger"
+        ui_row2 4  "查看节点链接" ""                   5  "重置 UUID / short_id 与端口" ""
+
+        echo
+        ui_sec "系统安全与小机器优化" "${PKG_MGR} · 北京时间 07:00"
+        ui_row2 6  "开启系统自动打补丁 (自动重启)" ""  7  "立即升级系统软件" ""
+        ui_row2 8  "扫描系统漏洞 / 安全更新" ""        9  "自动配置 Swap 交换空间 (≤2G)" ""
+
+        echo
+        ui_sec "软件与脚本更新" "每周日北京时间 07:00"
+        ui_row2 10 "开启/修改每周自动更新 (按组件)" "" 11 "关闭每周自动更新" ""
+        ui_row2 12 "立即更新 sing-box 内核" ""         13 "立即更新 AdGuardHome" ""
+        ui_row2 14 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
+
+        echo
+        ui_sec "去广告 DNS" "AdGuardHome · 标准 / 轻量模式"
+        ui_row2 15 "安装并接入 sing-box" ""            16 "订阅 / 校验规则 (切换模式)" ""
+        ui_row2 17 "卸载 AdGuardHome" "danger"
+
+        echo
+        ui_sec "Telegram 代理" "Teleproxy Docker · Fake-TLS"
+        ui_row2 18 "部署 Teleproxy" ""                 19 "开启/管理 Teleproxy 自动更新" ""
+        ui_row2 20 "查看连接链接与二维码" ""           21 "立即更新 Teleproxy 镜像" ""
+        ui_row2 22 "卸载 Teleproxy" "danger"
+
+        echo
+        ui_sec "诊断、维护与退出"
+        ui_row2 23 "查看需开放的端口与协议" ""         24 "配置备份与恢复" ""
+        ui_row2 25 "删除备份与清理缓存" ""             26 "查看运行与更新日志" ""
+        ui_row2 0  "退出面板" "muted"
+
+        ui_hr light
+        printf " ${C_DIM}快捷命令: q status │ q update │ q backup │ q clean │ q links${C_RST}\n"
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-26]: ")" choice
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
