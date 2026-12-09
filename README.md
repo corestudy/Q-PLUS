@@ -99,8 +99,9 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 - 依据 VPS 物理内存自适应配置 `net.core.rmem_max` / `wmem_max`（16 / 25 / 64 MiB）、`fq + bbr`、`tcp_fastopen`、`tcp_mtu_probing` 与 `tcp_slow_start_after_idle=0`，持久化至 `/etc/sysctl.d/99-q-plus-net.conf`。
 - 显著提升 **Hysteria2 / TUIC** 等 QUIC/UDP 协议在高丢包链路下的吞吐表现；自动检测只读容器环境（OpenVZ / 非特权 LXC）并安全跳过。安装 `sing-box` 时自动生效，也可随时通过菜单 `29` 或 `q bbr` 单独运行。
 
-### 4. AdGuardHome 去广告 DNS + 性能调优 + 看门狗
-- 安装脚本优先固定拉取官方最新 Release Tag（支持 GitHub API 限流重定向回退），DNS 严格仅监听 `127.0.0.1:5353`（同时修正 IPv4 `0.0.0.0` 与 IPv6 `::` 暴露风险）；交互安装默认推荐 Web 管理面板仅监听 `127.0.0.1`（通过 SSH 隧道访问）。
+### 4. AdGuardHome 去广告 DNS + 本地安全锁定 + 看门狗
+- 安装脚本优先固定拉取官方最新 Release Tag（支持 GitHub API 限流重定向回退），**Web 管理面板与 DNS 强制仅监听 `127.0.0.1`**（彻底杜绝 HTTP 明文管理面板与开放 DNS 暴露公网；管理面板仅限 SSH 隧道访问，已有旧配置可通过 `sudo q agh-lock` 一键锁定）。
+- 小内存机器（≤768MB）自动启用轻量去广告模式，默认 `5353` 端口冲突时自动切换空闲本地端口；初始化异常自动停止向导服务防止未授权接管。
 - **自动 DNS 性能与安全调优**：自动通过 `/control/dns_config` 配置 `ratelimit: 0`（彻底消除 `sing-box` 单机转发触发默认 20 QPS 限流的瓶颈）、并行加密 DoH 上游（Cloudflare + Google，`upstream_mode: parallel`）、**乐观缓存（`cache_optimistic: true`）**、`refuse_any: true` 及按内存自适应缓存大小，同时将查询日志与统计保留期缩短至 **24 小时**。
 - 内置关键域名白名单，支持**标准 / 轻量规则模式**（`adblockdns` + `anti-AD` / 仅 `anti-AD`），订阅前后自检异常自动回滚，配套每分钟巡检的 **DNS 看门狗**（连续 3 次无响应自动切回系统 DNS，恢复后切回）。
 
@@ -141,7 +142,8 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 | `q join <URL> <TOKEN> [NAME]` | **傻瓜式一键加入汇总中心**（自动 GeoIP 地区命名，未装机自动部署，已装机 2 秒绑定推送） |
 | `q status` | 查看系统资源、BBR/UDP、核心服务与多机汇总状态 |
 | `q doctor` | 运行端到端健康与安全诊断 |
-| `q hub [auto\|init\|merge\|info\|nodes\|rules\|uninstall]` | 一键自动/交互部署、合并与管理多 VPS 汇总中心（Hub） |
+| `q hub [auto\|init\|merge\|info\|nodes\|rules\|rotate\|uninstall]` | 一键自动/交互部署、合并、轮换密钥与管理多 VPS 汇总中心（Hub） |
+| `q agh-lock` | 强制将 AdGuardHome Web 面板与 DNS 锁定为仅本机 `127.0.0.1` 访问 |
 | `q sync [setup\|push\|off]` / `q push` | 绑定汇总中心、立即刷新并推送本机 YAML |
 | `q sub` / `q links` | 输出 Base64 聚合订阅 / 输出所有节点与 Teleproxy 链接 |
 | `q bbr` | 一键应用自适应 BBR + QUIC/UDP 内核调优 |
@@ -173,6 +175,6 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 
 1. **云厂商安全组**：脚本会自动放行系统内的 `ufw` / `firewalld`，若服务器位于阿里云、AWS、Oracle Cloud 等带外层防火墙的平台，请在控制台手动放行 `q ports` 输出提示的 TCP/UDP 端口（汇总中心 VPS 需放行 `q-plus-hub` 监听端口或反代 443 端口）。
 2. **多机汇总隐私与传输安全**：`merged.yaml` 包含所有节点凭据，请妥善保管 `HUB_SUB_TOKEN` 与 `HUB_PUSH_TOKEN`（切勿提交至公开 GitHub 仓库）；建议在汇总中心前配置 Caddy / Nginx 反向代理为 `https://`，实现节点推送与客户端订阅全链路加密。
-3. **AdGuardHome Web 管理端口安全**：建议交互安装时选择仅监听 `127.0.0.1` 并通过 SSH 隧道访问（`ssh -L 3000:127.0.0.1:3000 root@<服务器IP>`）。
+3. **AdGuardHome Web 管理面板安全**：脚本已强制将 AdGuardHome Web 面板与 DNS 均绑定在 `127.0.0.1`（禁止暴露到公网），请始终通过 SSH 隧道访问管理界面（`ssh -L 3000:127.0.0.1:3000 root@<服务器IP>`，本地打开 `http://127.0.0.1:3000`）；已有旧部署可执行 `sudo q agh-lock` 一键锁定。
 4. **小内存 VPS 提示**：启用 AdGuardHome 并加载两份去广告规则（约 34 万条）会增加内存占用，建议 512MB–1GB 内存机器开启 Swap（菜单 `9`，一键全套部署会自动创建）或在菜单 `16` 中切换为轻量模式（仅 `anti-AD`，约 9.6 万条）。
 5. **自动重启说明**：开启菜单 `6`（系统自动打补丁）后，若每日安全更新涉及 Linux 内核或核心组件，服务器会在更新完成后自动执行 `reboot` 使补丁生效（期间代理会短暂中断数十秒，重启后服务自动恢复）。
