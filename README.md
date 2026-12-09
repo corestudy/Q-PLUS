@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh && sudo bash q-plus.sh
 ```
 
-> 首次运行后，脚本会自动安装快捷命令，后续在终端直接输入 `q` 或 `Q` 即可再次唤起管理面板；同时支持非交互命令行参数：`q status` / `q update` / `q backup` / `q links`。
+> 首次运行后，脚本会自动安装快捷命令，后续在终端直接输入 `q` 或 `Q` 即可再次唤起管理面板；同时支持非交互命令行参数：`q status` / `q update` / `q backup` / `q clean` / `q links`。
 
 ---
 
@@ -67,14 +67,15 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
 - **按北京时间调度与按组件开关**：所有定时任务统一默认**北京时间（UTC+8）`07:00`**（启动时自动迁移旧版服务器时区配置），菜单 `10` 支持自定义时间并按组件（`sing-box` / `AdGuardHome` / `Teleproxy`）独立开关自动更新；`sing-box` 与 `Teleproxy` 升级失败均自动回滚，确认运行正常后自动清理旧内核 `.bak` 释放空间。
 - **一键更新脚本（菜单 `14`）**：直接从 GitHub 拉取最新 `q-plus.sh`，校验脚本头与 `bash -n` 语法后自动备份旧版并热重载面板。
 
-### 6. 端口/协议总览、配置备份与集中日志查看
+### 6. 端口/协议总览、配置备份、缓存清理与日志查看
 - **需开放端口与协议总览（菜单 `23`）**：自动读取已部署的 `sing-box`、`Teleproxy`、`AdGuardHome` 实际配置，按端口、传输协议（`TCP`/`UDP`）、实时监听状态以及放行建议（`必须放行` / `按需放行` / `仅本机勿开放`）分类展示，汇总云安全组放行清单，并支持一键放行至本机 `ufw` / `firewalld`（一键全套部署结束后也会自动输出）。
-- **配置备份与恢复（菜单 `24` / `q backup`）**：一键打包 `sing-box` / `AdGuardHome` / `Teleproxy` 配置与定时策略至 `/root/q-plus-backups/`（目录权限 `700`，自动保留最近 5 份，不含二进制内核），支持交互恢复并重启服务。
-- **日志中心（菜单 `25`）**：统一查看 `sing-box`（支持实时滚动）、`AdGuardHome`、`Teleproxy`、软件自动更新、DNS 看门狗、系统安全补丁与漏洞扫描报告。
+- **配置备份与恢复（菜单 `24` / `q backup`）**：一键打包 `sing-box` / `AdGuardHome` / `Teleproxy` 配置与定时策略至 `/root/q-plus-backups/`（目录权限 `700`，自动保留最近 5 份，不含二进制内核），支持交互恢复、删除历史备份并重启服务。
+- **删除备份与清理缓存（菜单 `25` / `q clean`）**：展示当前配置备份、组件升级 `.bak` 文件与 systemd 日志占用，提供一键安全清理（保留最新 1 份备份）、仅清缓存、按需删除配置备份、深度清空 4 种模式；安全清理包管理器缓存与无用依赖、Docker 悬空镜像/构建缓存（不影响运行中容器）以及压缩 systemd 日志至 50MB 以内。
+- **日志中心（菜单 `26`）**：统一查看 `sing-box`（支持实时滚动）、`AdGuardHome`、`Teleproxy`、软件自动更新、DNS 看门狗、系统安全补丁与漏洞扫描报告。
 
 ---
 
-## 菜单功能一览（顺序编号 `1`–`25`）
+## 菜单功能一览（顺序编号 `1`–`26`）
 
 | 编号 | 功能 |
 | :--- | :--- |
@@ -84,7 +85,7 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
 | `10` – `14` | 开启/修改/关闭每周软件自动更新（北京时间 `07:00`，支持按组件开关）、立即更新 `sing-box` / `AdGuardHome` / `Q-PLUS` 脚本 |
 | `15` – `17` | 安装并接入 `AdGuardHome`、订阅/校验去广告规则（支持标准/轻量模式切换）、卸载 `AdGuardHome` |
 | `18` – `22` | 部署 `Teleproxy`、开启/管理 Teleproxy 自动更新（北京时间 `07:00`）、查看链接与二维码、立即更新镜像、卸载 |
-| `23` – `25` | **查看需开放的端口与协议**（`23`）、**配置备份与恢复**（`24`）、查看各服务运行日志与漏洞报告（`25`） |
+| `23` – `26` | **查看需开放的端口与协议**（`23`）、**配置备份与恢复**（`24`）、**删除备份与清理缓存**（`25`）、查看运行与更新日志（`26`） |
 
 ---
 

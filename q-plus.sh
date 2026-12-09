@@ -11,9 +11,9 @@
 #   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353) + adblockdns.txt + anti-AD (支持轻量模式)
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
 #   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS)
-#   * 维护工具    : 需开放端口总览、配置备份/恢复、节点凭据重置、自动 Swap、集中日志查看
+#   * 维护工具    : 需开放端口总览、配置备份/恢复、删备份清缓存、节点凭据重置、自动 Swap、日志查看
 #
-# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q status|update|backup|links)
+# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q status|update|backup|clean|links)
 # ============================================================================
 export LANG=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive
@@ -1800,7 +1800,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
         systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
     echo "  说明: sing-box 与 Teleproxy 升级失败会自动回滚; 下载失败会自动重试并校验 SHA256。"
-    echo "  日志: $UPD_LOG (主菜单选 25 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 26 查看)"
 }
 
 disable_sw_autoupdate() {
@@ -1871,7 +1871,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-teleproxy-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
-    echo "  日志: $UPD_LOG (主菜单选 25 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 26 查看)"
 }
 
 disable_teleproxy_autoupdate() {
@@ -2835,9 +2835,166 @@ do_restore() {
 
 backup_menu() {
     local c
-    echo "1. 立即备份配置   2. 从备份恢复   0. 返回"
+    echo "1. 立即备份配置   2. 从备份恢复   3. 删除历史配置备份   0. 返回"
     read -rp "请选择: " c
-    case $c in 1) do_backup ;; 2) do_restore ;; *) return 0 ;; esac
+    case $c in 1) do_backup ;; 2) do_restore ;; 3) delete_backups_interactive ;; *) return 0 ;; esac
+}
+
+delete_backups_interactive() {
+    local files=() f n c
+    # shellcheck disable=SC2207
+    files=($(ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null))
+    if [ "${#files[@]}" -eq 0 ]; then yellow "暂无历史配置备份 ($BACKUP_DIR)"; return 0; fi
+    echo "当前历史配置备份 (共 ${#files[@]} 份, 目录 $BACKUP_DIR):"
+    n=1
+    for f in "${files[@]}"; do
+        echo "  $n. $(basename "$f")  ($(du -h "$f" | awk '{print $1}'))"
+        n=$((n + 1))
+    done
+    read -rp "输入编号删除单份, 输入 a 删除全部, 输入 k 仅保留最新 1 份 [0 取消]: " c
+    case $c in
+        a|A)
+            if ask_yn "确认删除全部 ${#files[@]} 份配置备份? [y/N]" n; then
+                rm -f "$BACKUP_DIR"/q-plus-*.tar.gz
+                green "已删除全部配置备份"
+            fi
+            ;;
+        k|K)
+            if [ "${#files[@]}" -le 1 ]; then
+                yellow "当前只有 1 份备份, 无需删减"
+            else
+                ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null | tail -n +2 | while read -r f; do rm -f "$f"; done
+                green "已保留最新 1 份配置备份, 其余旧备份已删除"
+            fi
+            ;;
+        *)
+            if [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#files[@]}" ]; then
+                f=${files[$((c - 1))]}
+                rm -f "$f"
+                green "已删除备份: $(basename "$f")"
+            else
+                yellow "已取消"
+            fi
+            ;;
+    esac
+}
+
+clean_caches_and_baks() { # clean_caches_and_baks [keep_all|keep1|delete_all]
+    local bk_mode=${1:-keep1} before after f removed_bak=0
+    before=$(get_disk_avail)
+
+    # 1. 配置备份清理
+    if [ -d "$BACKUP_DIR" ]; then
+        case $bk_mode in
+            keep1)
+                local old_cnt
+                old_cnt=$(ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null | tail -n +2 | wc -l)
+                if [ "${old_cnt:-0}" -gt 0 ]; then
+                    ls -1t "$BACKUP_DIR"/q-plus-*.tar.gz 2>/dev/null | tail -n +2 | while read -r f; do rm -f "$f"; done
+                    green "已清理旧配置备份 ${old_cnt} 份 (保留最新 1 份)"
+                fi
+                ;;
+            delete_all)
+                if ls "$BACKUP_DIR"/q-plus-*.tar.gz >/dev/null 2>&1; then
+                    rm -f "$BACKUP_DIR"/q-plus-*.tar.gz
+                    green "已删除全部配置备份 ($BACKUP_DIR)"
+                fi
+                ;;
+        esac
+    fi
+
+    # 2. 组件升级遗留的 .bak 与临时文件
+    if [ -f "$SB_BIN.bak" ]; then
+        if [ ! -x "$SB_BIN" ] || svc_is_active sing-box; then
+            rm -f "$SB_BIN.bak"; removed_bak=$((removed_bak + 1))
+        else
+            yellow "sing-box 当前未运行, 保留 $SB_BIN.bak 以便回滚"
+        fi
+    fi
+    for f in "$AGH_DIR/AdGuardHome.yaml.bak" "$SHORTCUT_BIN.bak" "$CONF_DIR/inbounds.json.bak" \
+             "$UPD_LOG.tmp" "$DNS_LOG.tmp"; do
+        if [ -f "$f" ]; then rm -f "$f"; removed_bak=$((removed_bak + 1)); fi
+    done
+    rm -rf /tmp/sing-box* 2>/dev/null || true
+    [ "$removed_bak" -gt 0 ] && green "已清理升级遗留 .bak / 临时文件 (${removed_bak} 项)"
+
+    # 3. 系统包管理器缓存与无用依赖
+    purple "清理系统包缓存 ($PKG_MGR) ..."
+    case $PKG_MGR in
+        apt)
+            apt-get autoremove -y -qq >/dev/null 2>&1 || true
+            apt-get autoclean -qq >/dev/null 2>&1 || true
+            apt-get clean >/dev/null 2>&1 || true
+            ;;
+        dnf)
+            dnf autoremove -y -q >/dev/null 2>&1 || true
+            dnf clean all >/dev/null 2>&1 || true
+            ;;
+        yum)    yum clean all >/dev/null 2>&1 || true ;;
+        apk)    rm -rf /var/cache/apk/* 2>/dev/null || true ;;
+        pacman) pacman -Sc --noconfirm >/dev/null 2>&1 || true ;;
+        zypper) zypper --non-interactive clean --all >/dev/null 2>&1 || true ;;
+    esac
+    green "系统包缓存与无用依赖已清理"
+
+    # 4. Docker 悬空镜像与构建缓存 (不影响正在运行的容器及在用镜像)
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        docker image prune -f >/dev/null 2>&1 || true
+        docker builder prune -f >/dev/null 2>&1 || true
+        green "Docker 悬空镜像与构建缓存已清理 (运行中容器不受影响)"
+    fi
+
+    # 5. 压缩系统日志与旧轮转日志
+    if [ "$INIT_SYS" = systemd ] && command -v journalctl >/dev/null 2>&1; then
+        journalctl --vacuum-size=50M >/dev/null 2>&1 || true
+        green "systemd 日志已压缩至 50MB 以内"
+    fi
+    rm -f "$SB_LOG_DIR"/*.gz 2>/dev/null || true
+
+    after=$(get_disk_avail)
+    green "清理完成! 根分区剩余空间: ${before} -> ${after}"
+}
+
+cleanup_menu() {
+    local bk_cnt=0 bk_sz="0" bak_list=() bak_sz="0" j_sz="无" f c
+    if [ -d "$BACKUP_DIR" ]; then
+        bk_cnt=$(find "$BACKUP_DIR" -maxdepth 1 -name 'q-plus-*.tar.gz' 2>/dev/null | wc -l)
+        [ "$bk_cnt" -gt 0 ] && bk_sz=$(du -sh "$BACKUP_DIR" 2>/dev/null | awk '{print $1}')
+    fi
+    for f in "$SB_BIN.bak" "$AGH_DIR/AdGuardHome.yaml.bak" "$SHORTCUT_BIN.bak" "$CONF_DIR/inbounds.json.bak"; do
+        [ -f "$f" ] && bak_list+=("$f")
+    done
+    [ "${#bak_list[@]}" -gt 0 ] && bak_sz=$(du -ch "${bak_list[@]}" 2>/dev/null | awk 'END{print $1}')
+    if [ "$INIT_SYS" = systemd ] && command -v journalctl >/dev/null 2>&1; then
+        j_sz=$(journalctl --disk-usage 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="up"){print $(i+1); exit}}')
+        [ -z "$j_sz" ] && j_sz="未知"
+    fi
+
+    printf " ${C_FRAME}╭────────────────────────────────────────────────────────${C_RST}\n"
+    printf " ${C_FRAME}│${C_RST}  ${C_BOLD}删除备份与清理缓存${C_RST}  ${C_DIM}(当前根分区剩余: %s)${C_RST}\n" "$(get_disk_avail)"
+    printf " ${C_FRAME}╰────────────────────────────────────────────────────────${C_RST}\n"
+    echo "  • 配置备份 ($BACKUP_DIR): ${bk_cnt} 份 (${bk_sz})"
+    echo "  • 升级旧备份 (.bak 文件): ${#bak_list[@]} 个 (${bak_sz})"
+    echo "  • systemd 历史日志占用  : ${j_sz}"
+    echo
+    echo "  1. 一键安全清理  — 保留最新 1 份配置备份, 清理其余旧备份 + 系统包缓存 + Docker 悬空镜像 + 压缩日志 (推荐)"
+    echo "  2. 仅清理缓存    — 保留全部配置备份, 仅清理 .bak 旧备份、包缓存、Docker 悬空镜像与旧日志"
+    echo "  3. 删除配置备份  — 查看并选择删除单份、仅留 1 份或清空 $BACKUP_DIR"
+    echo "  4. 深度清空      — 删除全部配置备份 + 全部缓存、.bak、Docker 悬空镜像与旧日志"
+    echo "  0. 返回"
+    echo
+    read -rp "请选择 [0-4]: " c
+    echo
+    case $c in
+        1) clean_caches_and_baks keep1 ;;
+        2) clean_caches_and_baks keep_all ;;
+        3) delete_backups_interactive ;;
+        4)
+            ask_yn "确认删除全部配置备份并清理全部缓存 (操作不可恢复)? [y/N]" n || return 0
+            clean_caches_and_baks delete_all
+            ;;
+        *) return 0 ;;
+    esac
 }
 
 close_ports() { # 参数: 端口/协议 ...
@@ -3023,14 +3180,15 @@ main_menu() {
         ui_opt 21 "立即更新 Teleproxy 镜像"  "拉取最新镜像并安全重建"
         ui_opt 22 "卸载 Teleproxy"           "删除容器与配置" "danger"
 
-        ui_grp "诊断、备份、日志与退出"
+        ui_grp "诊断、备份、清理与退出"
         ui_opt 23 "查看需开放的端口与协议"   "列出 TCP/UDP 端口、监听状态与放行汇总"
         ui_opt 24 "配置备份与恢复"           "sing-box / AdGuardHome / Teleproxy 配置"
-        ui_opt 25 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
+        ui_opt 25 "删除备份与清理缓存"       "清理旧备份、包缓存、Docker 悬空镜像与旧日志"
+        ui_opt 26 "查看运行与更新日志"       "sing-box / AGH / Teleproxy / 更新 / 漏洞"
         ui_opt 0  "退出面板"                 "" "muted"
         ui_end
         echo
-        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-25]: ")" choice
+        read -rp "$(printf " ${C_CYAN}❯${C_RST} 请输入编号 [0-26]: ")" choice
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
@@ -3057,7 +3215,8 @@ main_menu() {
             22) uninstall_teleproxy; pause ;;
             23) show_required_ports; pause ;;
             24) backup_menu; pause ;;
-            25) view_logs ;;
+            25) cleanup_menu; pause ;;
+            26) view_logs ;;
             0)  exit 0 ;;
             *)  red "无效选择"; sleep 1 ;;
         esac
@@ -3099,6 +3258,7 @@ case "${1:-menu}" in
         bash "$LIB_DIR/autoupdate.sh" all
         ;;
     backup)  do_backup ;;
+    clean)   clean_caches_and_baks keep1 ;;
     links)   show_nodes; echo; show_teleproxy_link ;;
-    *)       echo "用法: q [menu|status|update|backup|links]   (不带参数进入菜单)"; exit 2 ;;
+    *)       echo "用法: q [menu|status|update|backup|clean|links]   (不带参数进入菜单)"; exit 2 ;;
 esac
