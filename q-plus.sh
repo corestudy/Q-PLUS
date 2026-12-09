@@ -385,7 +385,15 @@ dns_probe_agh() { # dns_probe_agh port
 
 # ----------------------------- 环境与发行版检测 -----------------------------
 check_env() {
-    [[ $EUID -eq 0 ]] || { red "请使用 root 运行 (sudo -i 或 su -)"; exit 1; }
+    if [[ $EUID -ne 0 ]]; then
+        local src=${BASH_SOURCE[0]:-$0}
+        if command -v sudo >/dev/null 2>&1 && [ -f "$src" ]; then
+            yellow "当前非 root 用户, 正在通过 sudo 自动提权 ..."
+            exec sudo -E bash "$src" "$@"
+        fi
+        red "请使用 root 或 sudo 运行 (例如: curl -fsSL $SCRIPT_URL | sudo bash -s -- auto)"
+        exit 1
+    fi
     OS_ID=unknown; OS_PRETTY="Linux"
     if [ -r /etc/os-release ]; then
         # shellcheck disable=SC1091
@@ -3089,26 +3097,88 @@ uninstall_teleproxy() {
     green "Teleproxy 已彻底卸载 (Docker 引擎本身保留)"
 }
 
+# 自动探测本机 GeoIP 国家/城市并生成不冲突的节点标识名 (如 jp-tokyo-42 / us-la-18), 供汇总中心自动按地区分组
+detect_geo_node_name() {
+    local ip ip_bare suffix="" json cc="" city="" base=""
+    ip=$(get_ip)
+    ip_bare=${ip#[}; ip_bare=${ip_bare%]}
+    if [[ $ip_bare =~ ^([0-9]+\.){3}([0-9]+)$ ]]; then
+        suffix=${BASH_REMATCH[2]}
+    else
+        suffix=$(get_hostname | tr -dc 'A-Za-z0-9' | tail -c 4)
+        [ -n "$suffix" ] || suffix=$(rand_alnum 4)
+    fi
+
+    if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        json=$(curl -fsS -m 3 https://ipinfo.io/json 2>/dev/null || true)
+        if [ -n "$json" ]; then
+            cc=$(jq -r '.country // empty' <<<"$json" 2>/dev/null)
+            city=$(jq -r '.city // empty' <<<"$json" 2>/dev/null)
+        fi
+        if [ -z "$cc" ]; then
+            json=$(curl -fsS -m 3 https://ipwho.is/ 2>/dev/null || true)
+            if [ -n "$json" ]; then
+                cc=$(jq -r '.country_code // empty' <<<"$json" 2>/dev/null)
+                city=$(jq -r '.city // empty' <<<"$json" 2>/dev/null)
+            fi
+        fi
+    fi
+
+    cc=$(tr '[:upper:]' '[:lower:]' <<<"$cc" | tr -dc 'a-z')
+    city=$(tr '[:upper:]' '[:lower:]' <<<"$city" | tr -dc 'a-z0-9' | cut -c1-14)
+
+    if [ -n "$cc" ] && [ -n "$city" ]; then
+        base="${cc}-${city}-${suffix}"
+    elif [ -n "$cc" ]; then
+        base="${cc}-${suffix}"
+    else
+        base=$(get_hostname | tr -dc 'A-Za-z0-9._-' | cut -c1-32)
+        [ -n "$base" ] || base="vps-${suffix}"
+    fi
+    echo "$base"
+}
+
 # ============================================================================
-# 一键全套部署 (先升级系统软件, 再依次执行: 2 → 6 → 10 → 15 → 16 → 18 → 19)
+# 一键全套部署 (支持交互 / 零交互单机 auto / 零交互汇总主机 hub)
 # ============================================================================
-quick_deploy_all() {
-    clear
+quick_deploy_all() { # quick_deploy_all [interactive|auto|hub]
+    local deploy_mode=${1:-interactive} role_choice=1 join_url="" join_tok="" join_name=""
     AUTO_NEED_REBOOT=0
-    ui_banner "Q-PLUS  ·  一键全套部署" "7 → 2 → 6 → 10 → 15 → 16 → 18 → 19"
-    echo
-    echo " 即将自动执行以下 8 项任务 (全程免重复交互, 使用推荐默认配置):"
-    printf "   ${C_CYAN}[1/8]${C_RST} 菜单  7  — 立即升级系统软件并应用补丁 ${C_DIM}(含内核更新则在最后提示重启)${C_RST}\n"
-    printf "   ${C_CYAN}[2/8]${C_RST} 菜单  2  — 安装 sing-box ${C_DIM}(VLESS-Reality / Hysteria2 / TUIC, 小内存自动建 Swap)${C_RST}\n"
-    printf "   ${C_CYAN}[3/8]${C_RST} 菜单  6  — 开启系统每日自动打补丁 ${C_DIM}(北京时间 07:00, 内核更新自动重启)${C_RST}\n"
-    printf "   ${C_CYAN}[4/8]${C_RST} 菜单 10  — 开启每周日 ${UPDATE_TIME:-07:00} (北京时间) 代理软件自动更新\n"
-    printf "   ${C_CYAN}[5/8]${C_RST} 菜单 15  — 安装 AdGuardHome ${C_DIM}(127.0.0.1:5353, 接入 sing-box + 看门狗)${C_RST}\n"
-    printf "   ${C_CYAN}[6/8]${C_RST} 菜单 16  — 订阅并自检去广告规则 ${C_DIM}(adblockdns + anti-AD, 日志保留 24h)${C_RST}\n"
-    printf "   ${C_CYAN}[7/8]${C_RST} 菜单 18  — 部署 Teleproxy Telegram 代理 ${C_DIM}(Fake-TLS: www.cloudflare.com)${C_RST}\n"
-    printf "   ${C_CYAN}[8/8]${C_RST} 菜单 19  — 开启每周日 ${TP_UPDATE_TIME:-07:00} (北京时间) Teleproxy 独立自动更新\n"
-    echo
-    ui_hr light
-    ask_yn " 确认开始一键全套部署? [Y/n]" y || return 0
+
+    if [ "$deploy_mode" = interactive ]; then
+        clear
+        ui_banner "Q-PLUS  ·  傻瓜式一键全套部署" "零复杂配置 · 回车即完成"
+        echo
+        echo " 请选择本台 VPS 的部署角色:"
+        ui_row1 1 "单机一键全套部署"              "系统升级 + sing-box + BBR + Swap + 补丁 + AGH去广告 + Teleproxy" "accent" 26
+        ui_row1 2 "全套部署 + 设为多机汇总中心"   "全套部署 + 自动开启 Hub 汇总中心 (生成一键订阅 & 其他 VPS 加入命令)" "accent" 26
+        ui_row1 3 "全套部署 + 自动加入汇总中心"   "全套部署 + 自动按地区命名并推送 YAML 至已有的汇总中心" "" 26
+        ui_row1 0 "返回主菜单" "" "muted"
+        ui_hr light
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [1-3, 回车默认 1]: ")" role_choice || return 0
+        role_choice=${role_choice:-1}
+        case $role_choice in
+            1) ;;
+            2) deploy_mode=hub ;;
+            3)
+                echo
+                read -rp "请输入汇总中心地址 (如 http://1.2.3.4:18888): " join_url || return 0
+                join_url=${join_url%/}
+                [[ $join_url =~ ^https?:// ]] || { red "地址必须以 http:// 或 https:// 开头"; return 1; }
+                read -rp "请输入汇总中心推送密钥 (HUB_PUSH_TOKEN): " join_tok || return 0
+                [ -n "$join_tok" ] || { red "推送密钥不能为空"; return 1; }
+                read -rp "本机节点名 (直接回车将自动按 GeoIP 地区命名, 如 jp-tokyo-42): " join_name || true
+                join_hub_auto "$join_url" "$join_tok" "$join_name"
+                return $?
+                ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    [ "$deploy_mode" != interactive ] || clear
+    local total_steps=8
+    [ "$deploy_mode" = hub ] && total_steps=9
+    ui_banner "Q-PLUS  ·  一键全套部署 (${deploy_mode})" "全程免交互 · 自动优选 SNI / BBR / Swap"
 
     local steps=() status=()
     run_deploy_step() {
@@ -3123,14 +3193,17 @@ quick_deploy_all() {
         fi
     }
 
-    run_deploy_step "[1/8] 菜单  7 · 立即升级系统软件"              upgrade_now auto
-    run_deploy_step "[2/8] 菜单  2 · 安装 sing-box"                install_singbox auto
-    run_deploy_step "[3/8] 菜单  6 · 开启系统自动打补丁与自动重启" enable_os_autoupdate auto
-    run_deploy_step "[4/8] 菜单 10 · 开启每周软件自动更新"         enable_sw_autoupdate auto
-    run_deploy_step "[5/8] 菜单 15 · 安装并接入 AdGuardHome"       setup_agh auto
-    run_deploy_step "[6/8] 菜单 16 · 订阅并校验去广告规则"         agh_subscribe
-    run_deploy_step "[7/8] 菜单 18 · 部署 Teleproxy"               install_teleproxy auto
-    run_deploy_step "[8/8] 菜单 19 · 开启 Teleproxy 自动更新"      enable_teleproxy_autoupdate auto
+    run_deploy_step "[1/${total_steps}] 立即升级系统软件与安全补丁"         upgrade_now auto
+    run_deploy_step "[2/${total_steps}] 安装 sing-box + BBR加速 + 自动Swap"  install_singbox auto
+    run_deploy_step "[3/${total_steps}] 开启系统每日自动打补丁与自动重启"    enable_os_autoupdate auto
+    run_deploy_step "[4/${total_steps}] 开启每周代理软件自动更新"            enable_sw_autoupdate auto
+    run_deploy_step "[5/${total_steps}] 安装并调优 AdGuardHome (去广告DNS)"  setup_agh auto
+    run_deploy_step "[6/${total_steps}] 订阅并校验去广告规则"                agh_subscribe
+    run_deploy_step "[7/${total_steps}] 部署 Teleproxy Telegram 代理"        install_teleproxy auto
+    run_deploy_step "[8/${total_steps}] 开启 Teleproxy 独立自动更新"         enable_teleproxy_autoupdate auto
+    if [ "$deploy_mode" = hub ]; then
+        run_deploy_step "[9/${total_steps}] 部署多 VPS 汇总中心 (Hub + >1k★分流)" init_hub auto
+    fi
 
     echo
     ui_banner "一键全套部署结果汇总"
@@ -3143,10 +3216,18 @@ quick_deploy_all() {
         fi
     done
 
-    if [ -f "$URL_FILE" ]; then
+    if [ "$deploy_mode" = hub ] && [ -f "$HUB_ENV" ]; then
+        echo
+        hub_show_info
+    elif [ -f "$URL_FILE" ]; then
         echo
         green "=== sing-box 节点链接 ($URL_FILE) ==="
         cat "$URL_FILE"
+        if [ -s "$SUB_FILE" ]; then
+            echo
+            green "=== Base64 一键订阅 (复制导入 v2rayN / Shadowrocket / Karing) ==="
+            cat "$SUB_FILE"
+        fi
     fi
     if [ -f "$(agh_curlrc_path)" ]; then
         local agh_cred
@@ -3165,9 +3246,11 @@ quick_deploy_all() {
     show_required_ports brief
     echo
     if [ "${AUTO_NEED_REBOOT:-0}" -eq 1 ]; then
-        yellow "提示: 本次系统升级包含内核或核心组件更新, 请先保存上方节点链接与账号密码。"
-        if ask_yn "是否现在重启服务器 (reboot) 使新内核生效? [y/N]" n; then
-            reboot
+        yellow "提示: 本次系统升级包含内核或核心组件更新, 请先保存上方链接与密码, 随后执行 reboot 使新内核生效。"
+        if [ "$deploy_mode" = interactive ] && [ -t 0 ]; then
+            if ask_yn "是否现在重启服务器 (reboot) 使新内核生效? [y/N]" n; then
+                reboot
+            fi
         fi
     fi
 }
@@ -4000,6 +4083,13 @@ push_node_yaml() { # push_node_yaml [auto|manual]
     fi
 
     local ts; ts=$(date '+%F %T')
+    if [ "$SYNC_MODE" = local ]; then
+        if [ -f "$HUB_ENV" ]; then
+            hub_merge_now "$([ "$mode" = manual ] && echo verbose || echo quiet)"
+            return $?
+        fi
+        return 0
+    fi
     if [ "$SYNC_MODE" = ssh ]; then
         if [ -z "$SSH_TARGET" ]; then
             [ "$mode" = manual ] && red "SSH 同步目标未配置"
@@ -4064,10 +4154,10 @@ setup_node_sync() {
         cur_sp=$(awk -F= '/^SSH_PORT=/{print $2}' "$SYNC_ENV" 2>/dev/null)
         cur_key=$(awk -F= '/^SSH_KEY=/{print $2}' "$SYNC_ENV" 2>/dev/null)
     fi
-    [ -n "$cur_node" ] || cur_node=$(get_hostname)
+    [ -n "$cur_node" ] || cur_node=$(detect_geo_node_name)
 
     ui_banner "配置节点自动同步 (节点端 -> 汇总中心 VPS)" "节点变更时自动更新并推送 YAML"
-    echo "提示: 节点名建议包含地区前缀 (如 jp-tokyo / us-la / sg-01 / hk-01), 汇总中心将自动按地区分组!"
+    echo "提示: 已自动根据本机 GeoIP 推荐地区前缀节点名 (${cur_node}), 汇总中心将自动按地区分组!"
     echo
     local node_name mode_sel hub_url hub_tok ssh_target ssh_port ssh_key
     read -rp "本机节点标识名 (仅字母数字 . _ -, 回车默认 ${cur_node}): " node_name
@@ -4136,8 +4226,66 @@ disable_node_sync() {
     green "已取消本机节点自动同步配置"
 }
 
+# 傻瓜式一键加入汇总中心: 新 VPS 自动全套部署+推送, 已安装 sing-box 的 VPS 2 秒完成绑定并推送
+join_hub_auto() { # join_hub_auto HUB_URL HUB_TOKEN [NODE_NAME]
+    local hub_url=${1:-} hub_tok=${2:-} node_name=${3:-}
+    hub_url=${hub_url%/}
+    if [ -z "$hub_url" ] || [ -z "$hub_tok" ]; then
+        red "用法: q join <汇总中心地址> <推送密钥> [可选节点名]"
+        echo "示例: q join http://1.2.3.4:18888 YourPushToken"
+        return 1
+    fi
+    if ! [[ $hub_url =~ ^https?:// ]]; then
+        red "汇总中心地址必须以 http:// 或 https:// 开头: $hub_url"; return 1
+    fi
+
+    pkg_install curl jq ca-certificates >/dev/null 2>&1 || true
+    if [ -z "$node_name" ]; then
+        node_name=$(detect_geo_node_name)
+    fi
+    if ! [[ $node_name =~ ^[A-Za-z0-9._-]{1,48}$ ]]; then
+        node_name=$(tr -dc 'A-Za-z0-9._-' <<<"$node_name" | cut -c1-48)
+        [ -n "$node_name" ] || node_name="vps-$(rand_alnum 6)"
+    fi
+
+    ui_banner "Q-PLUS  ·  傻瓜式一键加入多机汇总中心" "节点名: ${node_name}"
+    mkdir -p "$WORK_DIR"
+    umask 077
+    cat >"$SYNC_ENV" <<EOF
+SYNC_MODE=http
+NODE_NAME=$node_name
+HUB_URL=$hub_url
+HUB_TOKEN=$hub_tok
+HUB_AUTO_PUSH=1
+HUB_TLS_INSECURE=0
+EOF
+    umask 022
+    green "已写入同步配置 ($SYNC_ENV): 节点名=[${node_name}] -> ${hub_url}"
+
+    if [ ! -x "$SB_BIN" ] || [ ! -f "$CONF_DIR/inbounds.json" ]; then
+        purple "检测到本机尚未安装代理节点, 正在执行全自动全套部署 (免交互) ..."
+        quick_deploy_all auto
+    else
+        green "检测到本机已安装 sing-box, 跳过重装, 直接刷新 YAML 并推送 ..."
+    fi
+
+    if [ -f "$CONF_DIR/inbounds.json" ]; then
+        build_node_artifacts --no-push
+        push_node_yaml manual
+        echo
+        green "==================== 一键加入汇总中心完成 ===================="
+        echo "  本机节点标识: ${node_name} (已自动按地区归类合并)"
+        echo "  以后本机每次重置凭据 / 换端口 / 换 SNI / 自动更新, 都会自动推送最新 YAML 至汇总中心!"
+        echo "  客户端直接刷新原订阅链接即可看到本机新节点, 无需重新导入。"
+    else
+        red "未能找到 $CONF_DIR/inbounds.json, 请检查上方安装日志"
+        return 1
+    fi
+}
+
 # 汇总中心端: 初始化 / 合并 / 查看订阅 / 管理节点 / 卸载
-init_hub() {
+init_hub() { # init_hub [interactive|auto]
+    local mode=${1:-interactive}
     purple "检查并安装 Python 3 (标准库零第三方依赖) ..."
     pkg_install python3 curl ca-certificates || { red "安装 python3 失败"; return 1; }
     if ! command -v python3 >/dev/null 2>&1; then
@@ -4158,33 +4306,41 @@ init_hub() {
         rule_cdn=$(awk -F= '/^HUB_RULE_CDN=/{print $2}' "$HUB_ENV" 2>/dev/null)
     fi
 
-    ui_banner "初始化多 VPS 节点汇总中心 (Hub VPS)" "自动合并多机 YAML + >1k★ GitHub 主流分流规则"
-    read -rp "汇总服务监听端口 [${hub_port}]: " inp
-    hub_port=${inp:-$hub_port}
-    if ! [[ $hub_port =~ ^[0-9]+$ ]] || [ "$hub_port" -lt 1 ] || [ "$hub_port" -gt 65535 ]; then
-        red "无效端口: $hub_port"; return 1
-    fi
-    if [ ! -f "$HUB_ENV" ] && port_in_use "$hub_port" tcp; then
-        red "tcp/$hub_port 已被占用, 请更换端口"; return 1
-    fi
+    if [ "$mode" = auto ]; then
+        if [ ! -f "$HUB_ENV" ] && port_in_use "$hub_port" tcp; then
+            pick_port hub_port tcp
+        fi
+        inc_local=1
+    else
+        ui_banner "初始化多 VPS 节点汇总中心 (Hub VPS)" "自动合并多机 YAML + >1k★ GitHub 主流分流规则"
+        read -rp "汇总服务监听端口 [${hub_port}]: " inp
+        hub_port=${inp:-$hub_port}
+        if ! [[ $hub_port =~ ^[0-9]+$ ]] || [ "$hub_port" -lt 1 ] || [ "$hub_port" -gt 65535 ]; then
+            red "无效端口: $hub_port"; return 1
+        fi
+        if [ ! -f "$HUB_ENV" ] && port_in_use "$hub_port" tcp; then
+            red "tcp/$hub_port 已被占用, 请更换端口"; return 1
+        fi
 
-    echo
-    echo "选择 GitHub 高星 (>1k★) 主流分流规则集:"
-    echo "  1. MetaCubeX/meta-rules-dat (5.8k+★) 官方 .mrs 二进制规则集 [推荐: Mihomo 内存最低/速度最快]"
-    echo "  2. Loyalsoldier/clash-rules (29.6k+★) + blackmatrix7/ios_rule_script (28.8k+★) 经典 YAML 规则集"
-    read -rp "请选择 [1/2, 回车默认 1]: " rc_sel
-    case ${rc_sel:-1} in
-        2) rule_prof=loyalsoldier ;;
-        *) rule_prof=meta-mrs ;;
-    esac
+        echo
+        echo "选择 GitHub 高星 (>1k★) 主流分流规则集:"
+        echo "  1. MetaCubeX/meta-rules-dat (5.8k+★) 官方 .mrs 二进制规则集 [推荐: Mihomo 内存最低/速度最快]"
+        echo "  2. Loyalsoldier/clash-rules (29.6k+★) + blackmatrix7/ios_rule_script (28.8k+★) 经典 YAML 规则集"
+        read -rp "请选择 [1/2, 回车默认 1]: " rc_sel
+        case ${rc_sel:-1} in
+            2) rule_prof=loyalsoldier ;;
+            *) rule_prof=meta-mrs ;;
+        esac
+
+        if ask_yn "若本机也安装了 sing-box, 是否自动将本机节点合并进统一 YAML? [Y/n]" y; then
+            inc_local=1
+        else
+            inc_local=0
+        fi
+    fi
 
     [ -n "${push_tok:-}" ] || push_tok=$(rand_alnum 32)
     [ -n "${sub_tok:-}" ]  || sub_tok=$(rand_alnum 32)
-    if ask_yn "若本机也安装了 sing-box, 是否自动将本机节点合并进统一 YAML? [Y/n]" y; then
-        inc_local=1
-    else
-        inc_local=0
-    fi
 
     umask 077
     cat >"$HUB_ENV" <<EOF
@@ -4197,6 +4353,14 @@ HUB_RULE_CDN=$rule_cdn
 HUB_INCLUDE_LOCAL=$inc_local
 EOF
     umask 022
+
+    # 若本机已安装 sing-box 且尚未按地区命名, 自动生成带 GeoIP 地区的本机 YAML 便于地区分组
+    if [ "$inc_local" = 1 ] && [ -f "$CONF_DIR/inbounds.json" ] && [ ! -f "$SYNC_ENV" ]; then
+        local local_geo; local_geo=$(detect_geo_node_name)
+        mkdir -p "$WORK_DIR"
+        (umask 077; printf 'SYNC_MODE=local\nNODE_NAME=%s\nHUB_AUTO_PUSH=0\n' "$local_geo" >"$SYNC_ENV")
+        build_node_artifacts --no-push || true
+    fi
 
     write_hub_service
     open_ports "${hub_port}/tcp"
@@ -4212,8 +4376,10 @@ EOF
 
     hub_merge_now quiet || true
     green "多 VPS 汇总中心 (q-plus-hub) 部署并启动成功!"
-    echo
-    hub_show_info
+    if [ "$mode" != auto ]; then
+        echo
+        hub_show_info
+    fi
 }
 
 hub_merge_now() { # hub_merge_now [quiet]
@@ -4249,14 +4415,17 @@ hub_show_info() {
     printf "  ${C_DIM}合并文件${C_RST}    %s\n" "$HUB_MERGED_YAML"
     printf "  ${C_DIM}节点目录${C_RST}    %s\n" "$HUB_NODES_DIR"
     ui_hr light
-    green "=== 1. 客户端一键订阅地址 (Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket) ==="
+    green "=== 1. 📱 客户端一键订阅地址 (直接粘贴至 Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket) ==="
     echo "  http://${ip}:${hub_port}/sub/${sub_tok}"
     echo
-    green "=== 2. 其他 VPS 节点绑定参数 (在其他 VPS 运行 q sync setup 填入) ==="
-    echo "  汇总中心地址: http://${ip}:${hub_port}"
-    echo "  推送密钥:     ${push_tok}"
+    green "=== 2. 🖥️ 其他 VPS 傻瓜式一键加入命令 (直接整行复制粘贴到任意其他 VPS 回车即可!) ==="
+    echo "  [新 VPS 全自动部署并自动按地区命名加入]:"
+    echo "  curl -fsSL ${SCRIPT_URL} | sudo bash -s -- join \"http://${ip}:${hub_port}\" \"${push_tok}\""
     echo
-    yellow "安全提示: 如需 HTTPS 加密订阅与推送, 可使用 Caddy / Nginx 反向代理本机 127.0.0.1:${hub_port}。"
+    echo "  [已装好 Q-PLUS 的 VPS 2 秒绑定并立即推送]:"
+    echo "  sudo q join \"http://${ip}:${hub_port}\" \"${push_tok}\""
+    echo
+    yellow "安全提示: 请放行云安全组 tcp/${hub_port}; 如需 HTTPS 加密订阅, 可用 Caddy / Nginx 反代本机 127.0.0.1:${hub_port}。"
 }
 
 hub_manage_nodes() {
@@ -4350,7 +4519,7 @@ hub_sync_menu() {
         echo
         ui_row1 0 "返回主菜单" "" "muted"
         ui_hr light
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-9]: ")" hc
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-9]: ")" hc || return 0
         echo
         case $hc in
             1) init_hub; pause ;;
@@ -4746,7 +4915,7 @@ view_logs() {
         echo
         ui_row1 0 "返回主菜单" "" "muted"
         ui_hr light
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-9]: ")" lc
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-9]: ")" lc || return 0
         echo
         case $lc in
             1)
@@ -5234,10 +5403,13 @@ show_status() {
         hub_s="$(svc_is_active q-plus-hub && ui_dot_on || ui_dot_off) Hub汇总 ${C_DIM}:${hp:-?} (${hn}机)${C_RST}"
     fi
     if [ -f "$SYNC_ENV" ]; then
-        local sn
-        sn=$(awk -F= '/^NODE_NAME=/{print $2}' "$SYNC_ENV" 2>/dev/null)
-        local sync_s="$(ui_dot_on) 自动推送 ${C_DIM}${sn:-$(get_hostname)}${C_RST}"
-        [ -n "$hub_s" ] && hub_s="${hub_s} ${C_DIM}│${C_RST} ${sync_s}" || hub_s="$sync_s"
+        local sn sm
+        sm=$(awk -F= '/^SYNC_MODE=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+        if [ "$sm" != local ]; then
+            sn=$(awk -F= '/^NODE_NAME=/{print $2}' "$SYNC_ENV" 2>/dev/null)
+            local sync_s="$(ui_dot_on) 自动推送 ${C_DIM}${sn:-$(get_hostname)}${C_RST}"
+            [ -n "$hub_s" ] && hub_s="${hub_s} ${C_DIM}│${C_RST} ${sync_s}" || hub_s="$sync_s"
+        fi
     fi
 
     ui_banner "Q-PLUS  ·  VPS 代理与安全运维面板" "快捷键: q / Q" "${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}"
@@ -5307,8 +5479,8 @@ main_menu() {
         ui_row2 0  "退出面板" "muted"
 
         ui_hr light
-        printf " ${C_DIM}快捷命令: q status │ q doctor │ q hub │ q push │ q sub │ q bbr │ q update${C_RST}\n"
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-31]: ")" choice
+        printf " ${C_DIM}快捷命令: q auto │ q hub-auto │ q join │ q doctor │ q hub │ q push │ q sub${C_RST}\n"
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-31]: ")" choice || exit 0
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
@@ -5348,12 +5520,21 @@ main_menu() {
     done
 }
 
-# 创建快捷命令 q / Q -> /usr/local/bin/q-plus.sh (本地副本, 不联网拉取第三方脚本)
+# 创建快捷命令 q / Q -> /usr/local/bin/q-plus.sh (支持本地文件复制与 curl|bash 管道自动落地)
 setup_shortcut() {
-    local src=${BASH_SOURCE[0]:-$0} name link
+    local src=${BASH_SOURCE[0]:-$0} name link tmp
     mkdir -p /usr/local/bin
     if [ -f "$src" ] && [ -r "$src" ] && [ ! "$src" -ef "$SHORTCUT_BIN" ]; then
         cp -f "$src" "$SHORTCUT_BIN" && chmod 755 "$SHORTCUT_BIN"
+    elif [ ! -f "$src" ] && [ ! -x "$SHORTCUT_BIN" ] && command -v curl >/dev/null 2>&1; then
+        tmp=$(mktemp)
+        if curl -fsSL -m 20 "$SCRIPT_URL" -o "$tmp" 2>/dev/null \
+            && head -n 1 "$tmp" | grep -q '^#!/usr/bin/env bash' \
+            && bash -n "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$SHORTCUT_BIN" && chmod 755 "$SHORTCUT_BIN"
+        else
+            rm -f "$tmp"
+        fi
     fi
     if [ -x "$SHORTCUT_BIN" ]; then
         for name in q Q; do
@@ -5367,20 +5548,28 @@ setup_shortcut() {
     fi
 }
 
-check_env
+check_env "$@"
 setup_shortcut
 load_state
 migrate_schedule
 
 case "${1:-menu}" in
-    menu|"") main_menu ;;
-    status)  show_status ;;
-    doctor)  run_doctor ;;
-    restart) restart_all_services ;;
-    ports)   show_required_ports ;;
-    bbr)     optimize_network ;;
-    sub)     export_subscription b64 ;;
-    push)    build_node_artifacts --no-push && push_node_yaml manual ;;
+    menu|"")
+        if [ ! -t 0 ] && [ -r /dev/tty ]; then
+            exec </dev/tty
+        fi
+        main_menu
+        ;;
+    auto)     quick_deploy_all auto ;;
+    hub-auto) quick_deploy_all hub ;;
+    join)     join_hub_auto "${2:-}" "${3:-}" "${4:-}" ;;
+    status)   show_status ;;
+    doctor)   run_doctor ;;
+    restart)  restart_all_services ;;
+    ports)    show_required_ports ;;
+    bbr)      optimize_network ;;
+    sub)      export_subscription b64 ;;
+    push)     build_node_artifacts --no-push && push_node_yaml manual ;;
     sync)
         case "${2:-menu}" in
             setup) setup_node_sync ;;
@@ -5391,7 +5580,10 @@ case "${1:-menu}" in
         ;;
     hub)
         case "${2:-menu}" in
-            init)      init_hub ;;
+            init)
+                if [ "${3:-}" = auto ] || [ "${3:-}" = --auto ]; then init_hub auto; else init_hub; fi
+                ;;
+            auto)      init_hub auto ;;
             merge)     hub_merge_now ;;
             info)      hub_show_info ;;
             nodes)     hub_manage_nodes ;;
@@ -5410,5 +5602,5 @@ case "${1:-menu}" in
     backup)  do_backup ;;
     clean)   clean_caches_and_baks keep1 ;;
     links)   show_nodes; echo; show_teleproxy_link ;;
-    *)       echo "用法: q [menu|status|doctor|hub|sync|push|update|restart|ports|links|sub|bbr|backup|clean]   (不带参数进入菜单)"; exit 2 ;;
+    *)       echo "用法: q [menu|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|hub|sync|push|update|restart|ports|links|sub|bbr|backup|clean]"; exit 2 ;;
 esac

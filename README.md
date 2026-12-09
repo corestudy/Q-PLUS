@@ -6,22 +6,43 @@ Q-PLUS 提供响应式交互终端面板，自动适配主流 Linux 发行版的
 
 ---
 
-## 一键部署
+## 🚀 傻瓜式一键部署（复制一行回车，全程免交互）
 
-使用具有 `root` 或 `sudo` 权限的账号运行：
+### 场景 A：多台 VPS 自动汇总为一个订阅（最推荐）
+
+1. **在第 1 台主 VPS（汇总中心）上执行**（自动完成全套部署 + 开启汇总中心 + 自动启用 `MetaCubeX/meta-rules-dat` 高星分流规则）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- hub-auto
+```
+
+> 执行完成后，终端会直接给出两行可一键复制的内容：
+> - **📱 客户端一键订阅地址**（直接粘进 Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket）
+> - **🖥️ 其他 VPS 傻瓜式一键加入命令**
+
+2. **在第 2 ~ N 台 VPS 上，直接粘贴主 VPS 输出的「一键加入命令」回车即可**：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- join "http://<主VPS_IP>:18888" "<推送密钥>"
+```
+
+> - **全自动按 GeoIP 地区命名防冲突**（如 `jp-tokyo-42`、`us-losangeles-18`、`sg-singapore-9`），汇总中心自动归类到对应地区 `url-test` 分组，无需手动起名！
+> - **新机自动全套部署并推送，已装机 2 秒完成绑定并推送**；此后任意一台 VPS 重置密钥/换端口/换 SNI/定时更新时都会自动刷新并合并进同一个订阅链接，客户端直接刷新即可。
+
+### 场景 B：单台 VPS 零交互一键全套部署
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- auto
+```
+
+### 场景 C：打开交互式管理面板
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o q-plus.sh && sudo bash q-plus.sh
 ```
 
-或使用 `wget`：
-
-```bash
-wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh && sudo bash q-plus.sh
-```
-
-> 首次运行后，脚本会自动安装快捷命令，后续在终端直接输入 `q` 或 `Q` 即可唤起管理面板；同时支持丰富的非交互命令行参数：
-> `q status` / `q doctor` / `q hub` / `q sync` / `q push` / `q sub` / `q bbr` / `q ports` / `q restart` / `q update` / `q backup` / `q clean` / `q links`
+> 首次运行（包括 `curl | bash` 管道模式）后会自动安装快捷命令，后续在终端直接输入 `q` 或 `Q` 即可唤起面板；支持全量非交互快捷命令：
+> `q auto` / `q hub-auto` / `q join` / `q status` / `q doctor` / `q hub` / `q sync` / `q push` / `q sub` / `q bbr` / `q ports` / `q restart` / `q update` / `q backup` / `q clean` / `q links`
 
 ---
 
@@ -70,10 +91,9 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
   - **默认 `meta-mrs`**：[MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)（**5.8k+ Stars**）官方 `.mrs` 二进制规则集，Mihomo 内核加载极快、内存占用最低。
   - **可选 `loyalsoldier`**：[Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)（**29.6k+ Stars**）+ [blackmatrix7/ios_rule_script](https://github.com/blackmatrix7/ios_rule_script)（**28.8k+ Stars**）经典 YAML 规则集。
 
-#### 快速配置多机汇总（3 步完成）
-1. **在主汇总 VPS 上**：运行 `q hub init`（或菜单 `31 → 1`），选择规则集与端口，记录输出的 **汇总中心地址**、**推送密钥（`HUB_PUSH_TOKEN`）** 与 **客户端订阅地址**。
-2. **在每台代理 VPS 上**：运行 `q sync setup`（或菜单 `31 → 7`），设置带地区前缀的节点名（如 `jp-tokyo`、`us-la`、`sg-01`），填入汇总中心地址与推送密钥，脚本将立即完成首次推送并开启后续变更自动同步。
-3. **在客户端导入订阅**：将汇总中心输出的 `http://<HUB_IP>:<PORT>/sub/<SUB_TOKEN>` 填入 Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket / Stash（响应头自带 `Profile-Update-Interval: 6` 自动定时刷新）。
+#### 快速配置多机汇总（傻瓜式 2 步完成）
+1. **在主汇总 VPS 上**：直接执行 `curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- hub-auto`（若本机已装好 Q-PLUS 可直接运行 `sudo q hub auto`），脚本自动完成部署并打印 **客户端订阅地址** 和 **其他 VPS 一键加入命令**。
+2. **在其他任意 VPS 上**：整行复制粘贴主 VPS 输出的 `join` 命令回车（自动按 GeoIP 地区命名防冲突、未装机则自动全套部署、已装机 2 秒完成绑定并推送），客户端导入主 VPS 的 `http://<HUB_IP>:<PORT>/sub/<SUB_TOKEN>` 即可永久自动同步全部节点（响应头自带 `Profile-Update-Interval: 6` 自动定时刷新）。
 
 ### 3. 内核网络加速（TCP BBR + QUIC/UDP 缓冲区调优）
 - 依据 VPS 物理内存自适应配置 `net.core.rmem_max` / `wmem_max`（16 / 25 / 64 MiB）、`fq + bbr`、`tcp_fastopen`、`tcp_mtu_probing` 与 `tcp_slow_start_after_idle=0`，持久化至 `/etc/sysctl.d/99-q-plus-net.conf`。
@@ -117,9 +137,11 @@ wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plu
 | 命令 | 说明 |
 | :--- | :--- |
 | `q` / `Q` | 打开交互式运维面板 |
+| `q auto` / `q hub-auto` | **零交互一键全套部署**（单机 / 全套 + 汇总中心主机） |
+| `q join <URL> <TOKEN> [NAME]` | **傻瓜式一键加入汇总中心**（自动 GeoIP 地区命名，未装机自动部署，已装机 2 秒绑定推送） |
 | `q status` | 查看系统资源、BBR/UDP、核心服务与多机汇总状态 |
 | `q doctor` | 运行端到端健康与安全诊断 |
-| `q hub [init\|merge\|info\|nodes\|rules\|uninstall]` | 部署/合并/管理多 VPS 汇总中心（Hub） |
+| `q hub [auto\|init\|merge\|info\|nodes\|rules\|uninstall]` | 一键自动/交互部署、合并与管理多 VPS 汇总中心（Hub） |
 | `q sync [setup\|push\|off]` / `q push` | 绑定汇总中心、立即刷新并推送本机 YAML |
 | `q sub` / `q links` | 输出 Base64 聚合订阅 / 输出所有节点与 Teleproxy 链接 |
 | `q bbr` | 一键应用自适应 BBR + QUIC/UDP 内核调优 |
