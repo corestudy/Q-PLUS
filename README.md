@@ -6,13 +6,33 @@ Q-PLUS 提供响应式交互终端面板，自动适配主流 Linux 发行版的
 
 ---
 
-## 🚀 一键安装脚本大全（复制一行回车即用）
+## 🚀 一键下载脚本与快速部署
 
-### 1. 多台 VPS 自动汇总为一个订阅（最推荐）
+### 1. 下载脚本并打开交互式面板（`curl` / `wget`）
+```bash
+# curl 版（推荐）
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o q-plus.sh && sudo bash q-plus.sh
+
+# wget 版
+wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh && sudo bash q-plus.sh
+```
+
+> 首次运行后会自动安装快捷命令，后续在终端直接输入 `q` 或 `Q` 即可再次唤起管理面板。
+
+### 2. 单台 VPS 零交互一键全套部署
+```bash
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- auto
+```
+
+### 3. 多台 VPS 一键部署汇总订阅（最推荐）
 
 **第 1 台主 VPS（全套部署 + 汇总中心 Hub 主机，全程零交互）**：
 ```bash
+# 新机直接一行部署
 curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- hub-auto
+
+# 若本机已安装 Q-PLUS，直接启用汇总中心
+sudo q hub auto
 ```
 
 > 执行完成后会自动打印：
@@ -24,34 +44,23 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | s
 # 全自动命名（如 jp-tokyo-42 / us-losangeles-18，新机自动全套部署，已装机 2 秒完成绑定推送）
 curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- join "http://<主VPS_IP>:18888" "<HUB_PUSH_TOKEN>"
 
-# 或指定自定义节点名（建议带地区前缀，如 jp-01 / us-la / sg-01 / hk-01）
-curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- join "http://<主VPS_IP>:18888" "<HUB_PUSH_TOKEN>" "jp-tokyo"
-```
+# 已安装 Q-PLUS 的机器直接加入
+sudo q join "http://<主VPS_IP>:18888" "<HUB_PUSH_TOKEN>"
 
-### 2. 单台 VPS 零交互一键全套部署
-```bash
-curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | sudo bash -s -- auto
-```
-
-### 3. 下载并打开交互式管理面板（`curl` / `wget`）
-```bash
-# curl 版
-curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o q-plus.sh && sudo bash q-plus.sh
-
-# wget 版
-wget -qO q-plus.sh https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh && sudo bash q-plus.sh
+# 可选：指定自定义节点名（建议带地区前缀，如 jp-01 / us-la / sg-01 / hk-01）
+sudo q join "http://<主VPS_IP>:18888" "<HUB_PUSH_TOKEN>" "jp-tokyo"
 ```
 
 ### 4. Alpine Linux 全新机器前置安装命令
-全新 Alpine 镜像默认不含 `bash` 与 `curl`，先执行一行安装前置工具后再运行上面的任意一键命令（以 `root` 运行可省略 `sudo`）：
+全新 Alpine 镜像默认不含 `bash` 与 `curl`，先执行一行安装前置工具后再运行上面的任意命令（以 `root` 运行可省略 `sudo`）：
 ```sh
 apk add --no-cache bash curl ca-certificates
-curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh | bash -s -- auto
+curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o q-plus.sh && bash q-plus.sh
 ```
 
 ### 5. 已有 VPS 一键升级到最新版本并应用全部安全加固
 ```bash
-# 已安装最新版（支持自动更新与热重载）
+# 已安装最新版（支持自动更新、错峰定时迁移与热重载）
 sudo q update && sudo q agh-lock && sudo q doctor
 
 # 老版本手动强制覆盖升级
