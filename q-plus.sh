@@ -1183,6 +1183,9 @@ update_self_script() {
     ln -sf "$target" /usr/local/bin/Q 2>/dev/null || true
     log "Q-PLUS 脚本已自动更新至最新版本"
     "$target" refresh-helpers >/dev/null 2>&1 || log "警告: refresh-helpers 执行失败"
+    if [ -f "$CONF_DIR/inbounds.json" ]; then
+        "$target" sub >/dev/null 2>&1 || true
+    fi
     if [ -f /etc/q-plus-hub/hub.env ]; then
         "$target" hub merge >/dev/null 2>&1 && log "已热更新 q-plus-hub 引擎并重新合并 merged.yaml" || log "警告: hub merge 热更新失败"
     fi
@@ -1662,7 +1665,82 @@ EOF
             chmod 600 "$SUB_FILE"
         fi
         cat >"$CLASH_FILE" <<EOF
-# Q-PLUS 本地生成的 Mihomo / Clash Meta 节点配置 (纯本地生成, 无第三方转换隐私风险)
+# Q-PLUS 本地生成的跨平台多设备通用 Mihomo / Clash Meta 配置 (可直接导入 Windows / macOS / iOS / Android 多设备共用)
+mixed-port: 7890
+allow-lan: false
+bind-address: '*'
+mode: rule
+log-level: warning
+ipv6: true
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: off
+global-client-fingerprint: chrome
+keep-alive-idle: 600
+keep-alive-interval: 30
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  respect-rules: true
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - https://cloudflare-dns.com/dns-query
+    - https://dns.google/dns-query
+  proxy-server-nameserver:
+    - https://doh.pub/dns-query
+    - https://dns.alidns.com/dns-query
+  direct-nameserver:
+    - https://doh.pub/dns-query
+    - https://dns.alidns.com/dns-query
+  fake-ip-filter:
+    - '+.lan'
+    - '+.local'
+    - '+.localdomain'
+    - '+.home.arpa'
+    - 'time.*.com'
+    - 'time.*.gov'
+    - 'time.*.edu.cn'
+    - 'time.*.apple.com'
+    - 'time.windows.com'
+    - 'time.android.com'
+    - 'time1.cloud.tencent.com'
+    - 'ntp.*.com'
+    - '+.ntp.org.cn'
+    - '+.pool.ntp.org'
+    - '+.msftconnecttest.com'
+    - '+.msftncsi.com'
+    - 'captive.apple.com'
+    - '+.push.apple.com'
+    - 'connectivitycheck.gstatic.com'
+    - 'connectivitycheck.android.com'
+    - '+.googleapis.cn'
+    - 'localhost.ptlogin2.qq.com'
+    - 'localhost.sec.qq.com'
+    - '+.stun.*.*'
+    - '+.stun.*.*.*'
+    - '+.turn.*.*'
+
 proxies:
   - name: "${name}-reality"
     type: vless
@@ -1687,6 +1765,7 @@ proxies:
     sni: "www.bing.com"
     alpn:
       - h3
+    udp: true
     fingerprint: "${fp_raw}"
     skip-cert-verify: true
 
@@ -1701,8 +1780,71 @@ proxies:
       - h3
     congestion-controller: bbr
     udp-relay-mode: native
+    reduce-rtt: true
     fingerprint: "${fp_raw}"
     skip-cert-verify: true
+
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - "♻️ 自动选择"
+      - "🔯 故障转移"
+      - "⚖️ 负载均衡"
+      - "${name}-reality"
+      - "${name}-hy2"
+      - "${name}-tuic"
+      - "DIRECT"
+
+  - name: "♻️ 自动选择"
+    type: url-test
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    tolerance: 50
+    lazy: true
+    proxies:
+      - "${name}-reality"
+      - "${name}-hy2"
+      - "${name}-tuic"
+
+  - name: "🔯 故障转移"
+    type: fallback
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    lazy: true
+    proxies:
+      - "${name}-reality"
+      - "${name}-hy2"
+      - "${name}-tuic"
+
+  - name: "⚖️ 负载均衡"
+    type: load-balance
+    strategy: consistent-hashing
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    lazy: true
+    proxies:
+      - "${name}-reality"
+      - "${name}-hy2"
+      - "${name}-tuic"
+
+  - name: "🎯 全球直连"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "🚀 节点选择"
+
+  - name: "🐟 漏网之鱼"
+    type: select
+    proxies:
+      - "🚀 节点选择"
+      - "♻️ 自动选择"
+      - "DIRECT"
+
+rules:
+  - GEOIP,LAN,🎯 全球直连,no-resolve
+  - GEOIP,CN,🎯 全球直连,no-resolve
+  - MATCH,🐟 漏网之鱼
 EOF
         chmod 600 "$CLASH_FILE"
     )
@@ -2003,8 +2145,8 @@ export_subscription() { # export_subscription [b64|all]
         cat "$SUB_FILE"
         echo
     fi
-    green "=== 3. Mihomo / Clash Meta 本地配置 ==="
-    echo "  已生成: $CLASH_FILE"
+    green "=== 3. Mihomo / Clash Meta 本地配置 (跨平台多设备通用) ==="
+    echo "  已生成: $CLASH_FILE (完整配置, 可直接拷贝至 Windows / macOS / iOS / Android 多设备共用)"
     echo
     if [ "$fmt" != all ] && ask_yn "是否在终端显示节点二维码 (需 qrencode)? [y/N]" n; then
         if ! command -v qrencode >/dev/null 2>&1; then
@@ -2924,6 +3066,9 @@ update_self() {
         fi
     done
     bash "$SHORTCUT_BIN" refresh-helpers >/dev/null 2>&1 || yellow "警告: 刷新辅助脚本失败, 可稍后执行 sudo q refresh-helpers"
+    if [ -f "$CONF_DIR/inbounds.json" ]; then
+        bash "$SHORTCUT_BIN" sub >/dev/null 2>&1 || true
+    fi
     if [ -f "$HUB_ENV" ]; then
         bash "$SHORTCUT_BIN" hub merge >/dev/null 2>&1 || yellow "警告: Hub 热重载合并失败, 可稍后执行 sudo q hub merge"
     fi
@@ -3947,6 +4092,7 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+import hashlib
 import hmac
 import http.server
 import json
@@ -3984,7 +4130,7 @@ CONN_SEM = threading.BoundedSemaphore(32)
 SUB_TOKEN_LOG_RE = re.compile(r"(/sub/)[^/\s?]+")
 RESERVED_NAMES = {
     "DIRECT", "REJECT", "PASS",
-    "🚀 节点选择", "♻️ 自动选择", "🔯 故障转移", "🤖 AI 服务", "📺 海外流媒体",
+    "🚀 节点选择", "♻️ 自动选择", "🔯 故障转移", "⚖️ 负载均衡", "🤖 AI 服务", "📺 海外流媒体",
     "📲 电报消息", "🌐 谷歌与GitHub", "🪟 微软服务", "🍎 苹果服务", "🎯 全球直连",
     "🛑 广告拦截", "🐟 漏网之鱼",
     "🇭🇰 香港节点", "🇯🇵 日本节点", "🇸🇬 狮城节点", "🇺🇸 美国节点", "🇹🇼 台湾节点", "🇪🇺 欧洲节点",
@@ -4484,7 +4630,7 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
 
     out = [
         "# ============================================================================",
-        f"# Q-PLUS Multi-VPS 统一汇总配置 (Mihomo / Clash Meta)",
+        f"# Q-PLUS Multi-VPS 统一汇总配置 (Mihomo / Clash Meta · 跨平台多设备通用)",
         f"# 生成时间: {now_bj}",
         f"# 汇总节点源: {len(node_summary)} 台 VPS | 代理条目: {len(proxy_names)} 条 | 规则集: {profile}",
         "# ============================================================================",
@@ -4496,8 +4642,9 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
         "ipv6: true",
         "unified-delay: true",
         "tcp-concurrent: true",
-        "find-process-mode: strict",
+        "find-process-mode: off",
         "global-client-fingerprint: chrome",
+        "keep-alive-idle: 600",
         "keep-alive-interval: 30",
         "",
         "profile:",
@@ -4537,10 +4684,30 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
         "  fake-ip-filter:",
         "    - '+.lan'",
         "    - '+.local'",
+        "    - '+.localdomain'",
+        "    - '+.home.arpa'",
         "    - 'time.*.com'",
+        "    - 'time.*.gov'",
+        "    - 'time.*.edu.cn'",
+        "    - 'time.*.apple.com'",
+        "    - 'time.windows.com'",
+        "    - 'time.android.com'",
+        "    - 'time1.cloud.tencent.com'",
         "    - 'ntp.*.com'",
+        "    - '+.ntp.org.cn'",
+        "    - '+.pool.ntp.org'",
         "    - '+.msftconnecttest.com'",
         "    - '+.msftncsi.com'",
+        "    - 'captive.apple.com'",
+        "    - '+.push.apple.com'",
+        "    - 'connectivitycheck.gstatic.com'",
+        "    - 'connectivitycheck.android.com'",
+        "    - '+.googleapis.cn'",
+        "    - 'localhost.ptlogin2.qq.com'",
+        "    - 'localhost.sec.qq.com'",
+        "    - '+.stun.*.*'",
+        "    - '+.stun.*.*.*'",
+        "    - '+.turn.*.*'",
         "",
     ]
 
@@ -4558,17 +4725,26 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
         "    url: \"https://www.gstatic.com/generate_204\"",
         "    interval: 300",
         "    tolerance: 50",
+        "    lazy: true",
     ]
     fb_extra = [
         "    url: \"https://www.gstatic.com/generate_204\"",
         "    interval: 300",
+        "    lazy: true",
+    ]
+    lb_extra = [
+        "    strategy: consistent-hashing",
+        "    url: \"https://www.gstatic.com/generate_204\"",
+        "    interval: 300",
+        "    lazy: true",
     ]
 
     if proxy_names:
-        main_select = ["♻️ 自动选择", "🔯 故障转移"] + region_names + proxy_names + ["DIRECT"]
+        main_select = ["♻️ 自动选择", "🔯 故障转移", "⚖️ 负载均衡"] + region_names + proxy_names + ["DIRECT"]
         out.extend(_emit_group("🚀 节点选择", "select", main_select))
         out.extend(_emit_group("♻️ 自动选择", "url-test", proxy_names, test_extra))
         out.extend(_emit_group("🔯 故障转移", "fallback", proxy_names, fb_extra))
+        out.extend(_emit_group("⚖️ 负载均衡", "load-balance", proxy_names, lb_extra))
         out.extend(_emit_group("🤖 AI 服务", "select", ai_region_names + ["🚀 节点选择", "♻️ 自动选择"] + proxy_names))
         out.extend(_emit_group("📺 海外流媒体", "select", ["🚀 节点选择", "♻️ 自动选择"] + region_names + proxy_names))
         out.extend(_emit_group("📲 电报消息", "select", ["🚀 节点选择", "♻️ 自动选择"] + region_names))
@@ -4702,13 +4878,23 @@ def make_handler(cfg_ref: dict):
             if not MERGED_YAML.is_file():
                 merge_all(cfg)
             data = MERGED_YAML.read_bytes()
+            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
             sub_name = re.sub(r"[^A-Za-z0-9._-]", "", cfg.get("HUB_SUB_NAME", "Q-PLUS.yaml")) or "Q-PLUS.yaml"
             interval = re.sub(r"[^0-9]", "", cfg.get("HUB_SUB_INTERVAL", "1")) or "1"
+            inm = self.headers.get("If-None-Match", "").strip()
+            if inm and inm == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Profile-Update-Interval", interval)
+                self.send_header("Cache-Control", "no-cache, must-revalidate")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/yaml; charset=utf-8")
             self.send_header("Content-Disposition", f"attachment; filename={sub_name}")
             self.send_header("Profile-Update-Interval", interval)
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if not head_only:
@@ -5439,7 +5625,7 @@ hub_manage_nodes() {
         local stem meta_f cnt ts src_ip
         stem=$(basename "$f" .yaml)
         meta_f="${f%.yaml}.meta"
-        cnt=$(grep -Ec '^[[:space:]]*-[[:space:]]*(\{.*name:|name:)' "$f" 2>/dev/null || true)
+        cnt=$(awk '/^proxies:/{f=1;next} /^[^[:space:]]/{f=0} f&&/^[[:space:]]+-[[:space:]]+(\{.*name:|name:)/{c++} END{print c+0}' "$f" 2>/dev/null || echo 0)
         cnt=${cnt:-0}
         ts="未知"; src_ip="-"
         if [ -f "$meta_f" ] && command -v jq >/dev/null 2>&1; then

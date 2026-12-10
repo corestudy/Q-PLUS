@@ -229,7 +229,7 @@ sudo tail -f /var/log/sb-autoupdate.log
   - **Hysteria2**（UDP，带 SAN 的自签 P-256 证书 + `pinSHA256` / Mihomo `fingerprint` 证书钉扎，伪装 `https://bing.com`）
   - **TUIC v5**（UDP，BBR 拥塞控制，ALPN `h3`，Mihomo YAML 启用 `fingerprint` 证书钉扎）
 - **原生安全分流策略（菜单 `28`）**：sing-box 1.12+ Rule Actions（`sniff` + 默认拦截 `bittorrent` 防 DMCA 封机 + 默认拦截 `ip_is_private` 防 SSRF）。
-- **纯本地多端订阅与二维码（菜单 `4` / `q sub`）**：本地生成 `url.txt`、Base64 订阅 `sub.b64` 与 Mihomo 配置 `clash-meta.yaml`，支持终端二维码展示。
+- **纯本地多端订阅与二维码（菜单 `4` / `q sub`）**：本地生成 `url.txt`、Base64 订阅 `sub.b64` 与完整可独立导入的跨平台多设备 Mihomo 配置 `clash-meta.yaml`（Windows / macOS / iOS / Android 多设备共用同一份 YAML），支持终端二维码展示。
 
 ### 2. 多 VPS 节点自动同步与 YAML 统一汇总中心（菜单 `31`）
 ```text
@@ -245,6 +245,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 - **高星分流规则源（>= 1k Stars）**：
   - 默认 `meta-mrs`：[MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)（**5.8k+ Stars**）官方 `.mrs` 二进制规则集。
   - 可选 `loyalsoldier`：[Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)（**29.6k+ Stars**）+ [blackmatrix7/ios_rule_script](https://github.com/blackmatrix7/ios_rule_script)（**28.8k+ Stars**）。
+- **跨平台多设备共用优化（同一份 YAML 支持 3+ 台设备同时使用）**：`find-process-mode: off`（兼容 PC / iOS / Android / 路由器且省电）、完整三端 `fake-ip-filter`（防 Android Wi-Fi 感叹号、iOS 门户/推送异常与 STUN 断连）、`keep-alive-idle: 600`、`lazy: true` 按需测速（避免多设备同时空转测速）、`⚖️ 负载均衡`（`consistent-hashing` 一致性哈希分流不掉登录态）、TUIC `reduce-rtt: true` 移动网络秒切，以及订阅接口 `ETag` / `304 Not Modified` 缓存。
 - **安全与高可用加固**：10s Socket 超时与 15s 请求体截止防 Slowloris、32 并发连接限流、跨进程 `flock` 合并锁、YAML 语法与防注入严格校验、支持每节点独立推送密钥（`/etc/q-plus-hub/node-tokens.env`）、systemd `TasksMax=64`/`MemoryMax=128M`、非阻塞工作线程 TLS 握手、日志 `/sub/***` 令牌脱敏与 512KB 自动截断、IPv6 双栈支持。
 
 ### 3. 内核网络加速（TCP BBR + QUIC/UDP 缓冲区调优）
