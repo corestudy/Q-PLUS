@@ -64,7 +64,7 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 sudo q update && sudo q agh-lock && sudo q doctor
 
 # 老版本手动强制覆盖升级
-curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o /usr/local/bin/q-plus.sh && sudo chmod 755 /usr/local/bin/q-plus.sh && sudo q refresh-helpers && sudo q agh-lock && sudo q hub merge 2>/dev/null || true
+sudo curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o /usr/local/bin/q-plus.sh && sudo chmod 755 /usr/local/bin/q-plus.sh && sudo q refresh-helpers && sudo q agh-lock && sudo q hub merge 2>/dev/null || true
 ```
 
 ---
@@ -227,8 +227,8 @@ sudo tail -f /var/log/sb-autoupdate.log
 - 一键生成三协议入站（三协议独立强密码、`/etc/sing-box/conf` 目录 `700` 与 `inbounds.json` 权限 `600` 加固、systemd `NoNewPrivileges` / `PrivateTmp`、OpenRC `rc_ulimit="-n 1048576"`）：
   - **VLESS-Reality**（TCP，`xtls-rprx-vision`，`fp=chrome`，**自动 TLS 1.3 测速优选最低延迟 SNI**，支持菜单 `27` 热切换）
   - **Hysteria2**（UDP，带 SAN 的自签 P-256 证书 + `pinSHA256` / Mihomo `fingerprint` 证书钉扎，伪装 `https://bing.com`）
-  - **TUIC v5**（UDP，BBR 拥塞控制，ALPN `h3` + `fingerprint` 证书钉扎）
-- **原生安全分流策略（菜单 `28`）**：sing-box 1.11+/1.12+ Rule Actions（`sniff` + 默认拦截 `bittorrent` 防 DMCA 封机 + 默认拦截 `ip_is_private` 防 SSRF）。
+  - **TUIC v5**（UDP，BBR 拥塞控制，ALPN `h3`，Mihomo YAML 启用 `fingerprint` 证书钉扎）
+- **原生安全分流策略（菜单 `28`）**：sing-box 1.12+ Rule Actions（`sniff` + 默认拦截 `bittorrent` 防 DMCA 封机 + 默认拦截 `ip_is_private` 防 SSRF）。
 - **纯本地多端订阅与二维码（菜单 `4` / `q sub`）**：本地生成 `url.txt`、Base64 订阅 `sub.b64` 与 Mihomo 配置 `clash-meta.yaml`，支持终端二维码展示。
 
 ### 2. 多 VPS 节点自动同步与 YAML 统一汇总中心（菜单 `31`）
@@ -245,10 +245,10 @@ sudo tail -f /var/log/sb-autoupdate.log
 - **高星分流规则源（>= 1k Stars）**：
   - 默认 `meta-mrs`：[MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)（**5.8k+ Stars**）官方 `.mrs` 二进制规则集。
   - 可选 `loyalsoldier`：[Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)（**29.6k+ Stars**）+ [blackmatrix7/ios_rule_script](https://github.com/blackmatrix7/ios_rule_script)（**28.8k+ Stars**）。
-- **安全与高可用加固**：10s Socket 超时防 Slowloris、32 并发连接限流、systemd `TasksMax=64`/`MemoryMax=128M`、非阻塞工作线程 TLS 握手、日志 `/sub/***` 令牌脱敏与 512KB 自动截断、IPv6 双栈支持。
+- **安全与高可用加固**：10s Socket 超时与 15s 请求体截止防 Slowloris、32 并发连接限流、跨进程 `flock` 合并锁、YAML 语法与防注入严格校验、支持每节点独立推送密钥（`/etc/q-plus-hub/node-tokens.env`）、systemd `TasksMax=64`/`MemoryMax=128M`、非阻塞工作线程 TLS 握手、日志 `/sub/***` 令牌脱敏与 512KB 自动截断、IPv6 双栈支持。
 
 ### 3. 内核网络加速（TCP BBR + QUIC/UDP 缓冲区调优）
-- 按 VPS 物理内存自适应配置 `rmem_max`/`wmem_max`（16 / 25 / 64 MiB）、`fq + bbr`、`tcp_fastopen`、`tcp_mtu_probing`（持久化至 `/etc/sysctl.d/99-q-plus-net.conf`），大幅提升 Hysteria2 / TUIC 吞吐并自动兼容只读容器跳过。
+- 按 VPS 物理内存自适应配置 `rmem_max`/`wmem_max`（16 / 25 / 64 MiB）与 `rmem_default`/`wmem_default`、`fq + bbr`（持久化 `tcp_bbr` 模块）、`tcp_fastopen`、`tcp_mtu_probing`（持久化至 `/etc/sysctl.d/99-z-q-plus-net.conf`），大幅提升 Hysteria2 / TUIC 吞吐并自动兼容只读容器跳过。
 
 ### 4. AdGuardHome 去广告 DNS + 本地安全锁定 + 看门狗
 - **强制仅监听本机 `127.0.0.1`**：Web 面板（`3000`）与 DNS（`5353`）均禁止暴露公网，已有旧部署可通过 `sudo q agh-lock` 一键锁定。
@@ -256,7 +256,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 - **DNS 自愈看门狗**：连续 3 次无响应先重启、仍失败自动降级回系统 DNS，降级期间每 15 分钟自动尝试拉起恢复。
 
 ### 5. Teleproxy（Telegram MTProto，Docker 部署）
-- 官方轻量镜像（`ghcr.io/teleproxy/teleproxy:latest`），启用 Direct-to-DC、Fake-TLS 与 `RANDOM_PADDING=true`，容器限制 `--security-opt no-new-privileges:true`、`--pids-limit 128`、`--memory 128m`，独立每日自动更新并校验 `RestartCount == 0` 失败自动回滚。
+- 官方轻量镜像（`ghcr.io/teleproxy/teleproxy:latest`），启用 Direct-to-DC、Fake-TLS 与 `RANDOM_PADDING=true`，容器限制 `--security-opt no-new-privileges:true`、`--cap-drop=ALL --cap-add=NET_BIND_SERVICE`、`--pids-limit 128`、`--memory 128m`，独立每日自动更新并校验 `RestartCount == 0` 失败自动回滚。
 
 ---
 
@@ -272,7 +272,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 | `15` – `17` | 安装并接入 `AdGuardHome`（自动锁定 `127.0.0.1` + 并行 DoH + 乐观缓存）、订阅/校验规则与切换模式（`16`）、卸载（`17`） |
 | `18` – `22` | 部署 `Teleproxy`、开启/管理自动更新、查看链接与二维码、立即更新镜像、卸载 |
 | `23` – `26` | 查看需开放端口与协议（`23`）、配置备份与恢复（`24`）、删除备份与清理缓存（`25`）、日志中心（`26`，含 9 类日志） |
-| `30` – `31` | **一键健康与安全诊断 `doctor`**（`30`）、**多 VPS 节点自动同步与 YAML 汇总中心**（`31`，含 9 项 Hub/节点管理功能） |
+| `30` – `31` | **一键健康与安全诊断 `doctor`**（`30`）、**多 VPS 节点自动同步与 YAML 汇总中心**（`31`，含 10 项 Hub/节点管理与密钥轮换功能） |
 | `0` | 退出面板 |
 
 ---
@@ -287,7 +287,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 | `/opt/AdGuardHome/` | AdGuardHome 程序、配置及 API 凭据（`.agh.curlrc`，权限 `600`） |
 | `/etc/teleproxy/` | Teleproxy Docker 环境配置（`docker.env`）与连接链接（`url.txt`） |
 | `/usr/local/lib/sb/` | 自动更新脚本（`autoupdate.sh`）、DNS 看门狗（`dns-watchdog.sh`）与汇总中心引擎（`q-plus-hub.py`） |
-| `/etc/sysctl.d/99-q-plus-net.conf` | TCP BBR 与 QUIC/UDP 缓冲区内核调优配置 |
+| `/etc/sysctl.d/99-z-q-plus-net.conf` | TCP BBR 与 QUIC/UDP 缓冲区内核调优配置（优先于 `99-sysctl.conf`） |
 | `/root/q-plus-backups/` | 配置备份归档目录（权限 `700`，自动保留最近 5 份） |
 | `/var/log/sing-box/sing-box.log` | `sing-box` 运行日志 |
 | `/var/log/q-plus-hub.log` / `/var/log/sb-sync.log` | 汇总中心日志（`600` 权限，自动脱敏 `/sub/***` 且超 512KB 截断）与节点同步日志 |
@@ -300,5 +300,5 @@ sudo tail -f /var/log/sb-autoupdate.log
 
 1. **云厂商安全组**：脚本会自动放行系统内的 `ufw` / `firewalld`，若服务器位于 GCP / AWS / 阿里云 / Oracle Cloud 等带外层安全组的平台，请新建来源为 `0.0.0.0/0` 的入站规则，放行 `sudo q ports` 列出的全部【必须放行】TCP/UDP 端口（汇总中心需放行 `tcp/18888` 或反代 443 端口）。
 2. **AdGuardHome 安全说明**：Web 面板（`3000`）与 DNS（`5353`）均已强制仅绑定 `127.0.0.1`，禁止开放至公网，管理面板请始终通过上方 SSH 隧道命令访问。
-3. **多机汇总隐私与传输安全**：`merged.yaml` 包含全部节点凭据，切勿上传至公开仓库；如令牌疑似泄露可随时运行 `sudo q hub rotate` 轮换密钥，建议在汇总中心前配置 Caddy / Nginx 反代 HTTPS。
+3. **多机汇总隐私与传输安全**：`merged.yaml` 包含全部节点凭据，切勿上传至公开仓库；如令牌疑似泄露可随时运行 `sudo q hub rotate`（或菜单 `31 -> 6`）轮换密钥；可在 `/etc/q-plus-hub/node-tokens.env` 为单台节点配置隔离推送密钥（`<节点名>=<密钥>`），加入时亦可用 `HUB_TOKEN='<密钥>' sudo -E q join ...` 避免命令行历史记录，建议在汇总中心前配置 Caddy / Nginx 反代 HTTPS 或在 `hub.env` 启用原生 TLS。
 4. **错峰自动更新与重启说明**：定时任务默认按北京时间错峰运行——**`07:00`** 系统安全补丁（含内核更新自动 `reboot`）→ **`07:30`** 软件/脚本每日更新与漏洞扫描（含 `DPkg::Lock::Timeout=120` 锁等待兜底）→ **`07:45`** Teleproxy 独立镜像更新，避免系统重启打断升级或包管理抢锁。
