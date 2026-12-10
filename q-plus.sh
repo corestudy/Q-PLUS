@@ -8,7 +8,7 @@
 #   * 代理节点    : sing-box (VLESS-Reality / Hysteria2 / TUIC v5, 智能 SNI 测速, 防 BT/SSRF 路由, 本地订阅/二维码)
 #   * 网络加速    : 自适应 BBR 拥塞控制 + QUIC/UDP 缓冲区调优 (消除 Hysteria2/TUIC 丢包限速)
 #   * 系统补丁    : 各发行版原生自动安全更新 (每日北京时间 07:00, 内核更新自动重启) + 漏洞扫描
-#   * 软件自动更新: 每日北京时间 07:00 (可自定义) 自动更新 Q-PLUS / sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
+#   * 软件自动更新: 每日北京时间 07:30 (错峰避开 07:00 系统补丁重启) 自动更新 Q-PLUS / sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
 #   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353, 并行 DoH + 乐观缓存 + 去限速) + adblockdns + anti-AD (支持轻量模式)
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
 #   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS + 随机填充 + 容器加固)
@@ -89,8 +89,8 @@ AGH_URL_ANTIAD=https://anti-ad.net/easylist.txt
 AGH_DNS_PORT=5353
 AGH_WEB_PORT=3000
 DNS_STRATEGY=prefer_ipv4
-UPDATE_TIME=07:00          # 北京时间 (UTC+8), 与服务器所在时区无关
-TP_UPDATE_TIME=07:00       # 北京时间 (UTC+8), Teleproxy 独立自动更新默认时间
+UPDATE_TIME=07:30          # 北京时间 (UTC+8), 错开 07:00 系统安全补丁与内核重启
+TP_UPDATE_TIME=07:45       # 北京时间 (UTC+8), Teleproxy 独立自动更新默认时间 (错峰防抢锁)
 CACHED_IP=""
 AUTO_CORE=1
 AUTO_AGH=1
@@ -532,15 +532,15 @@ load_state() {
     [ -f "$AGH_ENV" ] && . "$AGH_ENV"
     # shellcheck disable=SC1090
     [ -f "$SCHED_ENV" ] && . "$SCHED_ENV"
-    # 旧版本的时间按服务器时区保存, 统一迁移为北京时间默认 07:00
+    # 旧版本的时间按服务器时区保存, 统一迁移为北京时间错峰默认 (07:30 / 07:45)
     SCHED_LEGACY=0
     if [ -f "$SCHED_ENV" ] && ! grep -q '^UPDATE_TZ=bj' "$SCHED_ENV"; then
-        UPDATE_TIME=07:00
+        UPDATE_TIME=07:30
         SCHED_LEGACY=1
     fi
     TP_SCHED_LEGACY=0
     if [ -f "$SCHED_ENV" ] && grep -q '^TP_UPDATE_TIME=' "$SCHED_ENV" && ! grep -q '^TP_UPDATE_TZ=bj' "$SCHED_ENV"; then
-        TP_UPDATE_TIME=07:00
+        TP_UPDATE_TIME=07:45
         TP_SCHED_LEGACY=1
     fi
     return 0
@@ -1022,8 +1022,8 @@ scan_vuln() {
     [ -r /etc/os-release ] && . /etc/os-release
     if [ "$ID" = debian ] && command -v apt-get >/dev/null 2>&1; then
         if ! command -v debsecan >/dev/null 2>&1; then
-            apt-get update -qq >/dev/null 2>&1
-            apt-get install -y -qq --no-install-recommends debsecan >/dev/null 2>&1 || { log "debsecan 安装失败"; return 1; }
+            apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1
+            apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends debsecan >/dev/null 2>&1 || { log "debsecan 安装失败"; return 1; }
             [ -f /etc/default/debsecan ] && sed -i 's/^REPORT=.*/REPORT=false/' /etc/default/debsecan
         fi
         local suite=${VERSION_CODENAME:-} total pk high rc=0
@@ -1048,7 +1048,7 @@ scan_vuln() {
             log "debsecan 运行出错, 请查看 $VULN_LOG"
         fi
     elif command -v apt-get >/dev/null 2>&1; then
-        apt-get update -qq >/dev/null 2>&1
+        apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1
         apt list --upgradable 2>/dev/null | grep -i security >"$VULN_LOG" || true
         log "系统安全更新扫描 ($ID): 待装安全更新 $(wc -l <"$VULN_LOG") 项 (详情: $VULN_LOG)"
         [ -s "$VULN_LOG" ] && head -n 20 "$VULN_LOG" || echo "(没有待安装的安全更新)"
@@ -1254,8 +1254,8 @@ HELPER_EOF
 
     # ---- 3. systemd 定时器单元 (仅 systemd 系统写入; OpenRC 使用 cron) --------
     if [ "$INIT_SYS" = systemd ]; then
-        local sched_time=${UPDATE_TIME:-07:00} sched_cal
-        local tp_sched_time=${TP_UPDATE_TIME:-07:00} tp_sched_cal
+        local sched_time=${UPDATE_TIME:-07:30} sched_cal
+        local tp_sched_time=${TP_UPDATE_TIME:-07:45} tp_sched_cal
         sched_cal=$(bj_oncalendar "*" "$sched_time")
         tp_sched_cal=$(bj_oncalendar "*" "$tp_sched_time")
         cat >/etc/systemd/system/sb-autoupdate.service <<EOF
@@ -2445,26 +2445,52 @@ apply_tp_schedule() {
     fi
 }
 
-# 旧版本按服务器时区/每周保存的定时任务, 启动时自动迁移为 每日北京时间
+# 旧版本按服务器时区/每周或与 07:00 系统补丁同点的定时任务, 自动迁移为每日北京时间错峰调度 (07:30 / 07:45)
 migrate_schedule() {
     if sw_autoupdate_enabled; then
-        if [ "${SCHED_LEGACY:-0}" = 1 ] || [ "$(env_get "$SCHED_ENV" UPDATE_FREQ "")" != "daily" ]; then
-            [ "${SCHED_LEGACY:-0}" = 1 ] && UPDATE_TIME=07:00
-            kv_set "$SCHED_ENV" UPDATE_TIME "${UPDATE_TIME:-07:00}"
+        local cur_freq cur_stagger need_sw_mig=0
+        cur_freq=$(env_get "$SCHED_ENV" UPDATE_FREQ "")
+        cur_stagger=$(env_get "$SCHED_ENV" SCHED_STAGGER "")
+        if [ "${SCHED_LEGACY:-0}" = 1 ]; then
+            UPDATE_TIME=07:30; need_sw_mig=1
+        fi
+        if [ "$cur_freq" != "daily" ]; then
+            need_sw_mig=1
+        fi
+        if [ "$cur_stagger" != "1" ]; then
+            [ "${UPDATE_TIME:-07:00}" = "07:00" ] && UPDATE_TIME=07:30
+            need_sw_mig=1
+        fi
+        if [ "$need_sw_mig" -eq 1 ]; then
+            kv_set "$SCHED_ENV" UPDATE_TIME "${UPDATE_TIME:-07:30}"
             kv_set "$SCHED_ENV" UPDATE_TZ bj
             kv_set "$SCHED_ENV" UPDATE_FREQ daily
+            kv_set "$SCHED_ENV" SCHED_STAGGER 1
             apply_sw_schedule
-            yellow "已将软件与脚本自动更新迁移为: 每日北京时间 ${UPDATE_TIME:-07:00}"
+            yellow "已将软件与脚本自动更新迁移为错峰每日调度: 每日北京时间 ${UPDATE_TIME:-07:30} (避开 07:00 系统补丁重启)"
         fi
     fi
     if tp_autoupdate_enabled; then
-        if [ "${TP_SCHED_LEGACY:-0}" = 1 ] || [ "$(env_get "$SCHED_ENV" TP_UPDATE_FREQ "")" != "daily" ]; then
-            [ "${TP_SCHED_LEGACY:-0}" = 1 ] && TP_UPDATE_TIME=07:00
-            kv_set "$SCHED_ENV" TP_UPDATE_TIME "${TP_UPDATE_TIME:-07:00}"
+        local cur_tp_freq cur_tp_stagger need_tp_mig=0
+        cur_tp_freq=$(env_get "$SCHED_ENV" TP_UPDATE_FREQ "")
+        cur_tp_stagger=$(env_get "$SCHED_ENV" TP_SCHED_STAGGER "")
+        if [ "${TP_SCHED_LEGACY:-0}" = 1 ]; then
+            TP_UPDATE_TIME=07:45; need_tp_mig=1
+        fi
+        if [ "$cur_tp_freq" != "daily" ]; then
+            need_tp_mig=1
+        fi
+        if [ "$cur_tp_stagger" != "1" ]; then
+            [ "${TP_UPDATE_TIME:-07:00}" = "07:00" ] && TP_UPDATE_TIME=07:45
+            need_tp_mig=1
+        fi
+        if [ "$need_tp_mig" -eq 1 ]; then
+            kv_set "$SCHED_ENV" TP_UPDATE_TIME "${TP_UPDATE_TIME:-07:45}"
             kv_set "$SCHED_ENV" TP_UPDATE_TZ bj
             kv_set "$SCHED_ENV" TP_UPDATE_FREQ daily
+            kv_set "$SCHED_ENV" TP_SCHED_STAGGER 1
             apply_tp_schedule
-            yellow "已将 Teleproxy 独立自动更新迁移为: 每日北京时间 ${TP_UPDATE_TIME:-07:00}"
+            yellow "已将 Teleproxy 独立自动更新迁移为错峰每日调度: 每日北京时间 ${TP_UPDATE_TIME:-07:45}"
         fi
     fi
     if [ "$INIT_SYS" = systemd ] && [ "$PKG_MGR" = apt ] \
@@ -2481,12 +2507,12 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     local mode=${1:-interactive}
     load_state
     pkg_install curl jq ca-certificates || return 1
-    local cur_t=${UPDATE_TIME:-07:00} inp parsed out d h m
+    local cur_t=${UPDATE_TIME:-07:30} inp parsed out d h m
     if [ "$mode" = auto ]; then
         parsed=$cur_t
         AUTO_SELF=${AUTO_SELF:-1}; AUTO_CORE=${AUTO_CORE:-1}; AUTO_AGH=${AUTO_AGH:-1}; AUTO_TP=${AUTO_TP:-1}
     else
-        echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关。"
+        echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关 (默认 07:30, 错开 07:00 系统补丁与内核重启)。"
         while true; do
             read -rp "请输入每日自动更新的时间 (0-23 表示整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
             if parsed=$(parse_time "$inp" "$cur_t"); then
@@ -2506,6 +2532,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     kv_set "$SCHED_ENV" UPDATE_TIME "$parsed"
     kv_set "$SCHED_ENV" UPDATE_TZ bj
     kv_set "$SCHED_ENV" UPDATE_FREQ daily
+    kv_set "$SCHED_ENV" SCHED_STAGGER 1
     kv_set "$SCHED_ENV" AUTO_SELF "$AUTO_SELF"
     kv_set "$SCHED_ENV" AUTO_CORE "$AUTO_CORE"
     kv_set "$SCHED_ENV" AUTO_AGH "$AUTO_AGH"
@@ -2566,17 +2593,17 @@ tp_autoupdate_enabled() {
 enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     local mode=${1:-interactive}
     load_state
-    local cur_t=${TP_UPDATE_TIME:-07:00} inp parsed out d h m
+    local cur_t=${TP_UPDATE_TIME:-07:45} inp parsed out d h m
     if [ "$mode" = auto ]; then
         parsed=$cur_t
     else
-        echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关。"
+        echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关 (默认 07:45, 与系统补丁及主更新错峰)。"
         while true; do
             read -rp "请输入每日 Teleproxy 自动更新的时间 (0-23 表示整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
             if parsed=$(parse_time "$inp" "$cur_t"); then
                 break
             fi
-            red "时间格式无效, 请输入 0-23 (例如 7) 或 HH:MM (例如 07:30)"
+            red "时间格式无效, 请输入 0-23 (例如 7) 或 HH:MM (例如 07:45)"
         done
     fi
 
@@ -2584,6 +2611,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     kv_set "$SCHED_ENV" TP_UPDATE_TIME "$parsed"
     kv_set "$SCHED_ENV" TP_UPDATE_TZ bj
     kv_set "$SCHED_ENV" TP_UPDATE_FREQ daily
+    kv_set "$SCHED_ENV" TP_SCHED_STAGGER 1
     TP_UPDATE_TIME=$parsed
     apply_tp_schedule
 
@@ -2610,7 +2638,7 @@ manage_teleproxy_autoupdate() {
     load_state
     if tp_autoupdate_enabled; then
         local c
-        green "当前 Teleproxy 自动更新已开启 (每日 ${TP_UPDATE_TIME:-07:00} 北京时间)"
+        green "当前 Teleproxy 自动更新已开启 (每日 ${TP_UPDATE_TIME:-07:45} 北京时间)"
         echo "1. 修改自动更新时间"
         echo "2. 关闭 Teleproxy 自动更新"
         echo "0. 返回"
@@ -5795,13 +5823,13 @@ show_status() {
     fi
 
     if sw_autoupdate_enabled; then
-        upd_s="$(ui_dot_on) 日更 ${C_DIM}每日${UPDATE_TIME:-07:00}${C_RST}"
+        upd_s="$(ui_dot_on) 日更 ${C_DIM}每日${UPDATE_TIME:-07:30}${C_RST}"
     else
         upd_s="$(ui_dot_dim) ${C_DIM}日更 未启${C_RST}"
     fi
 
     if tp_autoupdate_enabled; then
-        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}每日${TP_UPDATE_TIME:-07:00}${C_RST}"
+        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}每日${TP_UPDATE_TIME:-07:45}${C_RST}"
     else
         tp_upd_s="$(ui_dot_dim) ${C_DIM}TP自更 未启${C_RST}"
     fi
@@ -5866,7 +5894,7 @@ main_menu() {
         ui_row2 29 "开启 BBR + QUIC/UDP 缓冲区加速" ""
 
         echo
-        ui_sec "软件与脚本更新" "每日北京时间 07:00"
+        ui_sec "软件与脚本更新" "每日北京时间 07:30 (与补丁错峰)"
         ui_row2 10 "开启/修改每日自动更新 (按组件)" "" 11 "关闭每日自动更新" ""
         ui_row2 12 "立即更新 sing-box 内核" ""         13 "立即更新 AdGuardHome" ""
         ui_row2 14 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
