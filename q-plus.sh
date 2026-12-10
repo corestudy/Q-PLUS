@@ -6008,5 +6008,5 @@ case "${1:-menu}" in
     backup)  do_backup ;;
     clean)   clean_caches_and_baks keep1 ;;
     links)   show_nodes; echo; show_teleproxy_link ;;
-    *)       echo "用法: q [menu|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|hub|sync|push|update|restart|ports|links|sub|bbr|backup|clean]"; exit 2 ;;
+    *)       echo "用法: q [menu|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"; exit 2 ;;
 esac
