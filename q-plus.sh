@@ -4,11 +4,11 @@
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
-#   * 一键全套部署: 自动依次执行 sing-box / 系统自动补丁重启 / 软件周更 / AGH / 规则 / Teleproxy / TP自更
+#   * 一键全套部署: 自动依次执行 sing-box / 系统自动补丁重启 / 软件日更 / AGH / 规则 / Teleproxy / TP自更
 #   * 代理节点    : sing-box (VLESS-Reality / Hysteria2 / TUIC v5, 智能 SNI 测速, 防 BT/SSRF 路由, 本地订阅/二维码)
 #   * 网络加速    : 自适应 BBR 拥塞控制 + QUIC/UDP 缓冲区调优 (消除 Hysteria2/TUIC 丢包限速)
 #   * 系统补丁    : 各发行版原生自动安全更新 (每日北京时间 07:00, 内核更新自动重启) + 漏洞扫描
-#   * 软件自动更新: 每周日北京时间 07:00 (可自定义) 自动更新 sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
+#   * 软件自动更新: 每日北京时间 07:00 (可自定义) 自动更新 Q-PLUS / sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
 #   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353, 并行 DoH + 乐观缓存 + 去限速) + adblockdns + anti-AD (支持轻量模式)
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
 #   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS + 随机填充 + 容器加固)
@@ -1256,11 +1256,11 @@ HELPER_EOF
     if [ "$INIT_SYS" = systemd ]; then
         local sched_time=${UPDATE_TIME:-07:00} sched_cal
         local tp_sched_time=${TP_UPDATE_TIME:-07:00} tp_sched_cal
-        sched_cal=$(bj_oncalendar 0 "$sched_time")
-        tp_sched_cal=$(bj_oncalendar 0 "$tp_sched_time")
+        sched_cal=$(bj_oncalendar "*" "$sched_time")
+        tp_sched_cal=$(bj_oncalendar "*" "$tp_sched_time")
         cat >/etc/systemd/system/sb-autoupdate.service <<EOF
 [Unit]
-Description=sing-box / AdGuardHome / Teleproxy auto update and vulnerability scan
+Description=Q-PLUS / sing-box / AdGuardHome / Teleproxy auto update and vulnerability scan
 After=network-online.target
 Wants=network-online.target
 
@@ -1271,7 +1271,7 @@ ExecStart=$LIB_DIR/autoupdate.sh all
 EOF
         cat >/etc/systemd/system/sb-autoupdate.timer <<EOF
 [Unit]
-Description=Weekly sing-box / AdGuardHome / Teleproxy update and vulnerability scan
+Description=Daily Q-PLUS / sing-box / AdGuardHome / Teleproxy update and vulnerability scan
 
 [Timer]
 OnCalendar=${sched_cal}
@@ -1294,7 +1294,7 @@ ExecStart=$LIB_DIR/autoupdate.sh teleproxy
 EOF
         cat >/etc/systemd/system/sb-teleproxy-autoupdate.timer <<EOF
 [Unit]
-Description=Weekly Teleproxy Docker image auto update
+Description=Daily Teleproxy Docker image auto update
 
 [Timer]
 OnCalendar=${tp_sched_cal}
@@ -1829,7 +1829,7 @@ install_singbox() { # install_singbox [auto]
     fi
     [ "$mode" = auto ] && return 0
     if ask_yn "是否开启系统安全补丁自动安装? [Y/n]" y; then enable_os_autoupdate; fi
-    if ask_yn "是否开启每周日自动更新已装代理软件 (sing-box / AdGuardHome / Teleproxy)? [Y/n]" y; then enable_sw_autoupdate; fi
+    if ask_yn "是否开启每日自动更新脚本与已装代理软件 (Q-PLUS / sing-box / AdGuardHome / Teleproxy)? [Y/n]" y; then enable_sw_autoupdate; fi
     if ask_yn "是否安装 AdGuardHome 去广告 (adblockdns + anti-AD)? [Y/n]" y; then setup_agh; fi
 }
 
@@ -2423,43 +2423,49 @@ sw_autoupdate_enabled() {
     fi
 }
 
-# 按当前 UPDATE_TIME (北京时间) 重新生成并启用每周更新定时任务
+# 按当前 UPDATE_TIME (北京时间) 重新生成并启用每日更新定时任务
 apply_sw_schedule() {
     ensure_helpers
     if [ "$INIT_SYS" = systemd ]; then
         systemctl enable --now sb-autoupdate.timer >/dev/null 2>&1
         systemctl restart sb-autoupdate.timer >/dev/null 2>&1
     else
-        cron_set autoupdate "$(bj_cron_fields 0 "$UPDATE_TIME") /usr/bin/env bash $LIB_DIR/autoupdate.sh all >/dev/null 2>&1"
+        cron_set autoupdate "$(bj_cron_fields "*" "$UPDATE_TIME") /usr/bin/env bash $LIB_DIR/autoupdate.sh all >/dev/null 2>&1"
     fi
 }
 
-# 按当前 TP_UPDATE_TIME (北京时间) 重新生成并启用 Teleproxy 独立定时任务
+# 按当前 TP_UPDATE_TIME (北京时间) 重新生成并启用 Teleproxy 独立每日定时任务
 apply_tp_schedule() {
     ensure_helpers
     if [ "$INIT_SYS" = systemd ]; then
         systemctl enable --now sb-teleproxy-autoupdate.timer >/dev/null 2>&1
         systemctl restart sb-teleproxy-autoupdate.timer >/dev/null 2>&1
     else
-        cron_set teleproxy-autoupdate "$(bj_cron_fields 0 "$TP_UPDATE_TIME") /usr/bin/env bash $LIB_DIR/autoupdate.sh teleproxy >/dev/null 2>&1"
+        cron_set teleproxy-autoupdate "$(bj_cron_fields "*" "$TP_UPDATE_TIME") /usr/bin/env bash $LIB_DIR/autoupdate.sh teleproxy >/dev/null 2>&1"
     fi
 }
 
-# 旧版本按服务器时区保存的时间, 启动时自动迁移为 北京时间 07:00
+# 旧版本按服务器时区/每周保存的定时任务, 启动时自动迁移为 每日北京时间
 migrate_schedule() {
-    if [ "${SCHED_LEGACY:-0}" = 1 ] && sw_autoupdate_enabled; then
-        kv_set "$SCHED_ENV" UPDATE_TIME 07:00
-        kv_set "$SCHED_ENV" UPDATE_TZ bj
-        UPDATE_TIME=07:00
-        apply_sw_schedule
-        yellow "已将每周自动更新时间统一迁移为: 北京时间 每周日 07:00"
+    if sw_autoupdate_enabled; then
+        if [ "${SCHED_LEGACY:-0}" = 1 ] || [ "$(env_get "$SCHED_ENV" UPDATE_FREQ "")" != "daily" ]; then
+            [ "${SCHED_LEGACY:-0}" = 1 ] && UPDATE_TIME=07:00
+            kv_set "$SCHED_ENV" UPDATE_TIME "${UPDATE_TIME:-07:00}"
+            kv_set "$SCHED_ENV" UPDATE_TZ bj
+            kv_set "$SCHED_ENV" UPDATE_FREQ daily
+            apply_sw_schedule
+            yellow "已将软件与脚本自动更新迁移为: 每日北京时间 ${UPDATE_TIME:-07:00}"
+        fi
     fi
-    if [ "${TP_SCHED_LEGACY:-0}" = 1 ] && tp_autoupdate_enabled; then
-        kv_set "$SCHED_ENV" TP_UPDATE_TIME 07:00
-        kv_set "$SCHED_ENV" TP_UPDATE_TZ bj
-        TP_UPDATE_TIME=07:00
-        apply_tp_schedule
-        yellow "已将 Teleproxy 独立自动更新时间统一迁移为: 北京时间 每周日 07:00"
+    if tp_autoupdate_enabled; then
+        if [ "${TP_SCHED_LEGACY:-0}" = 1 ] || [ "$(env_get "$SCHED_ENV" TP_UPDATE_FREQ "")" != "daily" ]; then
+            [ "${TP_SCHED_LEGACY:-0}" = 1 ] && TP_UPDATE_TIME=07:00
+            kv_set "$SCHED_ENV" TP_UPDATE_TIME "${TP_UPDATE_TIME:-07:00}"
+            kv_set "$SCHED_ENV" TP_UPDATE_TZ bj
+            kv_set "$SCHED_ENV" TP_UPDATE_FREQ daily
+            apply_tp_schedule
+            yellow "已将 Teleproxy 独立自动更新迁移为: 每日北京时间 ${TP_UPDATE_TIME:-07:00}"
+        fi
     fi
     if [ "$INIT_SYS" = systemd ] && [ "$PKG_MGR" = apt ] \
         && [ -f /etc/apt/apt.conf.d/52sb-unattended-upgrades ] \
@@ -2482,14 +2488,14 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     else
         echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关。"
         while true; do
-            read -rp "请输入每周日自动更新的时间 (0-23 表示整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
+            read -rp "请输入每日自动更新的时间 (0-23 表示整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
             if parsed=$(parse_time "$inp" "$cur_t"); then
                 break
             fi
             red "时间格式无效, 请输入 0-23 (例如 7) 或 HH:MM (例如 07:30)"
         done
 
-        echo "选择需要自动更新的组件 (回车=是; 选否则只能在菜单里手动更新):"
+        echo "选择需要每日自动更新的组件 (回车=是; 选否则只能在菜单里手动更新):"
         if ask_yn "  - Q-PLUS 脚本与汇总引擎 (跟随 GitHub 最新) [Y/n]" "$([ "${AUTO_SELF:-1}" = 1 ] && echo y || echo n)"; then AUTO_SELF=1; else AUTO_SELF=0; fi
         if ask_yn "  - sing-box 内核 [Y/n]" "$([ "${AUTO_CORE:-1}" = 1 ] && echo y || echo n)"; then AUTO_CORE=1; else AUTO_CORE=0; fi
         if ask_yn "  - AdGuardHome [Y/n]" "$([ "${AUTO_AGH:-1}" = 1 ] && echo y || echo n)"; then AUTO_AGH=1; else AUTO_AGH=0; fi
@@ -2499,6 +2505,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     mkdir -p "$LIB_DIR"
     kv_set "$SCHED_ENV" UPDATE_TIME "$parsed"
     kv_set "$SCHED_ENV" UPDATE_TZ bj
+    kv_set "$SCHED_ENV" UPDATE_FREQ daily
     kv_set "$SCHED_ENV" AUTO_SELF "$AUTO_SELF"
     kv_set "$SCHED_ENV" AUTO_CORE "$AUTO_CORE"
     kv_set "$SCHED_ENV" AUTO_AGH "$AUTO_AGH"
@@ -2506,10 +2513,10 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
     UPDATE_TIME=$parsed
     apply_sw_schedule
 
-    out=$(bj_to_local 0 "${parsed%:*}" "${parsed#*:}")
+    out=$(bj_to_local "*" "${parsed%:*}" "${parsed#*:}")
     read -r d h m <<<"$out"
-    green "已开启: 每周日 ${parsed} (北京时间, ±5分钟) 自动更新, 并扫描一次系统漏洞"
-    echo "  对应服务器本地时间: 周${DOW_CN[$d]} ${h}:${m} (时区 $(date +%Z))"
+    green "已开启: 每日 ${parsed} (北京时间, ±5分钟) 自动更新, 并扫描一次系统漏洞"
+    echo "  对应服务器本地时间: 每日 ${h}:${m} (时区 $(date +%Z))"
     echo "  自动更新组件: Q-PLUS=$([ "$AUTO_SELF" = 1 ] && echo 是 || echo 否)  sing-box=$([ "$AUTO_CORE" = 1 ] && echo 是 || echo 否)  AdGuardHome=$([ "$AUTO_AGH" = 1 ] && echo 是 || echo 否)  Teleproxy=$([ "$AUTO_TP" = 1 ] && echo 是 || echo 否)"
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
@@ -2524,7 +2531,7 @@ disable_sw_autoupdate() {
     else
         cron_del autoupdate
     fi
-    yellow "已关闭每周日自动更新定时任务 (不影响第 6 项的系统安全补丁自动安装)"
+    yellow "已关闭每日软件与脚本自动更新定时任务 (不影响第 6 项的系统安全补丁自动安装)"
 }
 
 update_singbox_now() {
@@ -2565,7 +2572,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     else
         echo "更新时间按【北京时间 (UTC+8)】计算, 与服务器所在时区无关。"
         while true; do
-            read -rp "请输入每周日 Teleproxy 自动更新的时间 (0-23 表示整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
+            read -rp "请输入每日 Teleproxy 自动更新的时间 (0-23 表示整点, 或 HH:MM, 回车默认 ${cur_t}): " inp
             if parsed=$(parse_time "$inp" "$cur_t"); then
                 break
             fi
@@ -2576,13 +2583,14 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     mkdir -p "$LIB_DIR"
     kv_set "$SCHED_ENV" TP_UPDATE_TIME "$parsed"
     kv_set "$SCHED_ENV" TP_UPDATE_TZ bj
+    kv_set "$SCHED_ENV" TP_UPDATE_FREQ daily
     TP_UPDATE_TIME=$parsed
     apply_tp_schedule
 
-    out=$(bj_to_local 0 "${parsed%:*}" "${parsed#*:}")
+    out=$(bj_to_local "*" "${parsed%:*}" "${parsed#*:}")
     read -r d h m <<<"$out"
-    green "已开启 Teleproxy 独立自动更新: 每周日 ${parsed} (北京时间, ±5分钟) 自动拉取最新镜像并安全重建 (失败自动回滚)"
-    echo "  对应服务器本地时间: 周${DOW_CN[$d]} ${h}:${m} (时区 $(date +%Z))"
+    green "已开启 Teleproxy 独立自动更新: 每日 ${parsed} (北京时间, ±5分钟) 自动拉取最新镜像并安全重建 (失败自动回滚)"
+    echo "  对应服务器本地时间: 每日 ${h}:${m} (时区 $(date +%Z))"
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-teleproxy-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
@@ -2602,7 +2610,7 @@ manage_teleproxy_autoupdate() {
     load_state
     if tp_autoupdate_enabled; then
         local c
-        green "当前 Teleproxy 自动更新已开启 (每周日 ${TP_UPDATE_TIME:-07:00} 北京时间)"
+        green "当前 Teleproxy 自动更新已开启 (每日 ${TP_UPDATE_TIME:-07:00} 北京时间)"
         echo "1. 修改自动更新时间"
         echo "2. 关闭 Teleproxy 自动更新"
         echo "0. 返回"
@@ -3240,7 +3248,7 @@ EOF
 
     [ "$mode" = auto ] && return 0
     if ! tp_autoupdate_enabled; then
-        if ask_yn "是否开启 Teleproxy 独立每周自动更新 (拉取最新镜像并安全重建)? [Y/n]" y; then
+        if ask_yn "是否开启 Teleproxy 独立每日自动更新 (拉取最新镜像并安全重建)? [Y/n]" y; then
             enable_teleproxy_autoupdate
         fi
     else
@@ -3395,7 +3403,7 @@ quick_deploy_all() { # quick_deploy_all [interactive|auto|hub]
     run_deploy_step "[1/${total_steps}] 立即升级系统软件与安全补丁"         upgrade_now auto
     run_deploy_step "[2/${total_steps}] 安装 sing-box + BBR加速 + 自动Swap"  install_singbox auto
     run_deploy_step "[3/${total_steps}] 开启系统每日自动打补丁与自动重启"    enable_os_autoupdate auto
-    run_deploy_step "[4/${total_steps}] 开启每周代理软件自动更新"            enable_sw_autoupdate auto
+    run_deploy_step "[4/${total_steps}] 开启每日软件与脚本自动更新"          enable_sw_autoupdate auto
     run_deploy_step "[5/${total_steps}] 安装并调优 AdGuardHome (去广告DNS)"  setup_agh auto
     run_deploy_step "[6/${total_steps}] 订阅并校验去广告规则"                agh_subscribe
     run_deploy_step "[7/${total_steps}] 部署 Teleproxy Telegram 代理"        install_teleproxy auto
@@ -5301,7 +5309,7 @@ view_logs() {
         ui_row2 3 "AdGuardHome 服务日志" ""          4 "Teleproxy 容器日志 (docker)" ""
         echo
         ui_sec "维护与安全日志"
-        ui_row2 5 "软件每周自动更新日志" ""          6 "DNS 看门狗切换日志" ""
+        ui_row2 5 "软件与脚本每日自动更新日志" ""      6 "DNS 看门狗切换日志" ""
         ui_row2 7 "系统安全补丁自动安装日志" ""      8 "系统漏洞 / 安全更新报告" ""
         ui_row2 9 "多 VPS 同步与汇总中心日志" ""
         echo
@@ -5787,13 +5795,13 @@ show_status() {
     fi
 
     if sw_autoupdate_enabled; then
-        upd_s="$(ui_dot_on) 周更 ${C_DIM}周日${UPDATE_TIME:-07:00}${C_RST}"
+        upd_s="$(ui_dot_on) 日更 ${C_DIM}每日${UPDATE_TIME:-07:00}${C_RST}"
     else
-        upd_s="$(ui_dot_dim) ${C_DIM}周更 未启${C_RST}"
+        upd_s="$(ui_dot_dim) ${C_DIM}日更 未启${C_RST}"
     fi
 
     if tp_autoupdate_enabled; then
-        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}周日${TP_UPDATE_TIME:-07:00}${C_RST}"
+        tp_upd_s="$(ui_dot_on) TP自更 ${C_DIM}每日${TP_UPDATE_TIME:-07:00}${C_RST}"
     else
         tp_upd_s="$(ui_dot_dim) ${C_DIM}TP自更 未启${C_RST}"
     fi
@@ -5841,7 +5849,7 @@ main_menu() {
         printf " ${C_GREEN}★${C_RST} ${C_BOLD}${C_GREEN}快速部署${C_RST}  "
         ui_item_print 1 "一键全套部署" "accent"
         if [ "$UI_TWO_COL" -eq 1 ]; then
-            printf " ${C_DIM}(升级系统 → sing-box → 补丁 → 周更 → AGH → Teleproxy)${C_RST}\n"
+            printf " ${C_DIM}(升级系统 → sing-box → 补丁 → 日更 → AGH → Teleproxy)${C_RST}\n"
         else
             printf "\n             ${C_DIM}(升级系统 → sing-box → 补丁 → AGH → Teleproxy)${C_RST}\n"
         fi
@@ -5858,8 +5866,8 @@ main_menu() {
         ui_row2 29 "开启 BBR + QUIC/UDP 缓冲区加速" ""
 
         echo
-        ui_sec "软件与脚本更新" "每周日北京时间 07:00"
-        ui_row2 10 "开启/修改每周自动更新 (按组件)" "" 11 "关闭每周自动更新" ""
+        ui_sec "软件与脚本更新" "每日北京时间 07:00"
+        ui_row2 10 "开启/修改每日自动更新 (按组件)" "" 11 "关闭每日自动更新" ""
         ui_row2 12 "立即更新 sing-box 内核" ""         13 "立即更新 AdGuardHome" ""
         ui_row2 14 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
 

@@ -68,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh -o 
 | 命令 | 说明 |
 | :--- | :--- |
 | `sudo q` / `sudo Q` / `sudo q menu` | 打开交互式运维管理面板 |
-| `sudo q auto` | **单机零交互一键全套部署**（小内存优先建 Swap → 升级系统 → sing-box + BBR → 补丁 → 周更 → AGH → Teleproxy） |
+| `sudo q auto` | **单机零交互一键全套部署**（小内存优先建 Swap → 升级系统 → sing-box + BBR → 补丁 → 每日自动更新 → AGH → Teleproxy） |
 | `sudo q hub-auto` | **主 VPS 零交互一键全套部署 + 开启多机汇总中心（Hub）**，输出订阅链接与一键加入命令 |
 | `sudo q join <URL> <TOKEN> [节点名]` | **节点 VPS 傻瓜式一键加入汇总中心**（先做 2 秒连通与密钥预检，未装机自动部署，已装机 2 秒绑定并推送） |
 
@@ -247,7 +247,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 - **DNS 自愈看门狗**：连续 3 次无响应先重启、仍失败自动降级回系统 DNS，降级期间每 15 分钟自动尝试拉起恢复。
 
 ### 5. Teleproxy（Telegram MTProto，Docker 部署）
-- 官方轻量镜像（`ghcr.io/teleproxy/teleproxy:latest`），启用 Direct-to-DC、Fake-TLS 与 `RANDOM_PADDING=true`，容器限制 `--security-opt no-new-privileges:true`、`--pids-limit 128`、`--memory 128m`，独立周更并校验 `RestartCount == 0` 失败自动回滚。
+- 官方轻量镜像（`ghcr.io/teleproxy/teleproxy:latest`），启用 Direct-to-DC、Fake-TLS 与 `RANDOM_PADDING=true`，容器限制 `--security-opt no-new-privileges:true`、`--pids-limit 128`、`--memory 128m`，独立每日自动更新并校验 `RestartCount == 0` 失败自动回滚。
 
 ---
 
@@ -259,7 +259,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 | `2` – `5` | 安装 / 彻底卸载 `sing-box`、查看节点链接/本地订阅/二维码（`4`）、重置凭据/密钥与端口（`5`） |
 | `27` – `28` | 切换 Reality 伪装域名（自动 TLS 1.3 测速，`27`）、安全分流策略（防 BT / 防 SSRF，`28`） |
 | `6` – `9`, `29` | 开启系统每日自动打补丁与内核自动重启（`6`）、立即升级系统（`7`）、漏洞扫描（`8`）、自动配置 Swap（`9`）、开启 BBR + UDP 加速（`29`） |
-| `10` – `14` | 开启/修改/关闭每周自动更新（支持 Q-PLUS 脚本 / sing-box / AGH / Teleproxy 按组件开关）、立即更新各组件与脚本 |
+| `10` – `14` | 开启/修改/关闭每日自动更新（北京时间 `07:00`，支持 Q-PLUS 脚本 / sing-box / AGH / Teleproxy 按组件开关）、立即更新各组件与脚本 |
 | `15` – `17` | 安装并接入 `AdGuardHome`（自动锁定 `127.0.0.1` + 并行 DoH + 乐观缓存）、订阅/校验规则与切换模式（`16`）、卸载（`17`） |
 | `18` – `22` | 部署 `Teleproxy`、开启/管理自动更新、查看链接与二维码、立即更新镜像、卸载 |
 | `23` – `26` | 查看需开放端口与协议（`23`）、配置备份与恢复（`24`）、删除备份与清理缓存（`25`）、日志中心（`26`，含 9 类日志） |
