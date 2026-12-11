@@ -1,4 +1,4 @@
-# Q-PLUS (`v1.0.1`)
+# Q-PLUS (`v1.0.2`)
 
 > 跨发行版 Linux VPS 一键代理、多机节点 YAML 自动汇总与安全运维管理脚本（`sing-box` / `AdGuardHome` / `Teleproxy` / `Multi-VPS Hub`）
 
@@ -112,7 +112,9 @@ sudo curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.s
 ### 5. 诊断、安全加固与系统运维命令
 | 命令 | 说明 |
 | :--- | :--- |
-| `q version` / `q -v` | 查看当前 Q-PLUS 脚本版本号（`v1.0.1` 起按语义化版本递增） |
+| `q version` / `q -v` | 查看当前 Q-PLUS 脚本版本号（按语义化版本递增） |
+| `q changelog` | 查看最近一次脚本更新变更报告（`/var/log/sb-last-update.log`）与内置历史版本更新日志（无需 `sudo`） |
+| `q diff` | 对比上一版备份（`q-plus.sh.bak`）与当前脚本的代码变动统计与逐行 `diff -u` 差异（无需 `sudo`） |
 | `sudo q status` | 显示系统资源、BBR/UDP 状态、核心服务、定时任务与多机汇总状态卡片 |
 | `sudo q doctor` | **一键端到端健康与安全诊断**（校验配置语法、端口暴露审计、DNS 解析与去广告拦截、**Reality Target 共享 CDN 偷跑风险与防重放审计**、网卡累计流量、BBR、NTP 时钟、Hub `/health`） |
 | `sudo q traffic` | **网卡流量与 Reality 连接异常审计**（内核级主网卡 RX/TX 流量与日均预警、Reality 端口活跃来源 IP 排行、Target 共享 CDN 检测、`vnstat` 日/月独立统计） |
@@ -120,7 +122,7 @@ sudo curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.s
 | `sudo q agh-lock` | **强制将 AdGuardHome Web 面板与 DNS 锁定至仅本机 `127.0.0.1`**（修复公网 3000/5353 暴露） |
 | `sudo q bbr` | 一键应用按内存自适应的 TCP BBR + QUIC/UDP 缓冲区内核调优 |
 | `sudo q restart` | 一键重启所有已安装服务（`AdGuardHome` / `sing-box` / `Teleproxy` / `q-plus-hub`） |
-| `sudo q update` | 立即执行全量更新（Q-PLUS 脚本 + Hub 引擎热更新 + `sing-box` + `AdGuardHome` + `Teleproxy` + 节点同步 + 漏洞扫描） |
+| `sudo q update` | 立即执行全量更新（Q-PLUS 脚本 + 自动展示本次更新变更摘要 + Hub 引擎热更新 + `sing-box` + `AdGuardHome` + `Teleproxy` + 节点同步 + 漏洞扫描） |
 | `sudo q backup` | 一键打包备份全部核心配置与密钥至 `/root/q-plus-backups/`（权限 `700`，自动保留最近 5 份） |
 | `sudo q clean` | 一键安全清理（保留最新 1 份备份，清理旧备份、升级 `.bak`、包缓存、Docker 悬空镜像、压缩 systemd 日志至 50MB） |
 | `sudo q refresh-helpers` | 强制重新生成 `/usr/local/lib/sb/` 下的辅助脚本与 systemd 定时器配置 |
@@ -274,7 +276,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 | `13` – `17` | 开启/修改/关闭每日自动更新（`13`/`14`，默认北京时间 `07:30` 与 `07:00` 系统补丁错峰，按组件开关）、立即更新 sing-box / AdGuardHome / Q-PLUS 脚本（`15`/`16`/`17`） |
 | `18` – `20` | 安装并接入 `AdGuardHome`（`18`，自动锁定 `127.0.0.1` + 并行 DoH + 乐观缓存）、订阅/校验规则与切换模式（`19`）、卸载（`20`） |
 | `21` – `25` | 部署 `Teleproxy`（`21`）、开启/管理自动更新（`22`）、查看链接与二维码（`23`）、立即更新镜像（`24`）、卸载（`25`） |
-| `26` – `29` | 查看需开放端口与协议（`26`）、配置备份与恢复（`27`）、删除备份与清理缓存（`28`）、日志中心（`29`，含 9 类日志） |
+| `26` – `29` | 查看需开放端口与协议（`26`）、配置备份与恢复（`27`）、删除备份与清理缓存（`28`）、日志中心（`29`，含 10 类日志，第 `10` 项可查看脚本版本日志与最近更新变更） |
 | `30` – `32` | **一键健康与安全诊断 `doctor`**（`30`）、**多 VPS 节点自动同步与 YAML 汇总中心**（`31`，含 10 项 Hub/节点管理与密钥轮换功能）、**网卡流量与 Reality 防偷跑审计**（`32`，含 `vnStat` 一键安装、`iftop` 实时流量与活跃连接来源审计） |
 | `0` | 退出面板 |
 
@@ -294,7 +296,8 @@ sudo tail -f /var/log/sb-autoupdate.log
 | `/root/q-plus-backups/` | 配置备份归档目录（权限 `700`，自动保留最近 5 份） |
 | `/var/log/sing-box/sing-box.log` | `sing-box` 运行日志 |
 | `/var/log/q-plus-hub.log` / `/var/log/sb-sync.log` | 汇总中心日志（`600` 权限，自动脱敏 `/sub/***` 且超 512KB 截断）与节点同步日志 |
-| `/var/log/sb-autoupdate.log` / `/var/log/sb-dns.log` | 软件自动更新日志与 DNS 看门狗切换日志 |
+| `/var/log/sb-autoupdate.log` / `/var/log/sb-last-update.log` | 软件自动更新日志与最近一次脚本更新变更报告（`q changelog` 查看） |
+| `/var/log/sb-dns.log` | DNS 看门狗切换日志 |
 | `/var/log/sb-vuln-scan.log` | 系统漏洞 / 安全更新扫描报告 |
 
 ---

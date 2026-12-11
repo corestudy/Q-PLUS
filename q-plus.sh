@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.1 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.2 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -13,9 +13,9 @@
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
 #   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS + 随机填充 + 容器加固)
 #   * 多节点汇总  : 多 VPS 节点变更自动更新并推送 YAML -> 汇总中心 VPS 自动合并去重 + >1k★ GitHub 主流分流规则 + 一键订阅
-#   * 维护与诊断  : 一键健康诊断 (q doctor)、网卡流量与 Reality 回落防偷跑审计 (q traffic)、需开放端口总览、备份/清理、自动 Swap、日志查看
+#   * 维护与诊断  : 一键健康诊断 (q doctor)、网卡流量与 Reality 回落防偷跑审计 (q traffic)、更新变更查看 (q changelog/diff)、备份/清理、日志查看
 #
-# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q version|status|doctor|traffic|sni|sync|hub|sub|bbr|ports|update|restart|backup|clean)
+# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q version|changelog|diff|status|doctor|traffic|sni|sync|hub|sub|bbr|ports|update|restart|backup|clean)
 # ============================================================================
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
@@ -23,9 +23,28 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="1.0.2"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
+SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
+LAST_UPDATE_REPORT=/var/log/sb-last-update.log
+
+# ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
+# 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
+read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.2 (2026-12-11) ===
+- 新增脚本更新变更展示: 每次手动更新 (菜单 17) 或自动更新 (q update / 每日定时) 自动展示新旧版本之间的更新日志、GitHub 提交记录与代码行数变更摘要
+- 手动更新完成后自动停留展示本次修改内容，支持输入 d 查看新旧脚本完整代码差异 (diff -u)，不再 1 秒清屏跳过
+- 新增 q changelog / q diff 快捷命令与日志中心第 10 项「脚本版本日志与最近更新变更」，随时查看历史更新与最近一次自动更新改了什么
+
+=== v1.0.1 (2026-12-11) ===
+- 新增语义化脚本版本号体系 (SCRIPT_VERSION / q version / q -v)
+- 防 REALITY 未认证回落流量偷跑: 默认候选池替换为 7 个非大型共享公共 CDN 且支持 TLS 1.3 + HTTP/2 的独立基础设施域名 (覆盖亚太/美西/欧洲)
+- 新增三层共享 CDN 自动风险检测 (黑名单 + DNS CNAME + 单次复用 HTTPS 响应头) 与自定义域名告警确认
+- 加固 vless-reality 默认启用 max_time_difference: "2m" 防重放
+- 升级 q doctor 安全审计，新增菜单 32 / q traffic (网卡流量、Reality 端口来源 IP 排行、vnStat/iftop 监控) 与 q sni 快捷命令
+- 主菜单序号严格按 1-32 顺序重排并同步全仓库提示文案与文档
+CHANGELOG_EOF
 WORK_DIR=/etc/sing-box
 CONF_DIR=$WORK_DIR/conf
 TPL_DIR=$WORK_DIR/dns-tpl
@@ -1160,8 +1179,10 @@ scan_vuln() {
 
 update_self_script() {
     local url="https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh"
+    local commits_api="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=5"
     local target="/usr/local/bin/q-plus.sh"
-    local tmp old_ver new_ver
+    local report_file="/var/log/sb-last-update.log"
+    local tmp old_ver new_ver chg_notes diff_stat commits_txt line
     mkdir -p /usr/local/bin
     tmp=$(mktemp /usr/local/bin/.q-plus.XXXXXX) || return 1
     if ! curl -fsSL "${CURL_RETRY[@]}" -m 30 -H 'Cache-Control: no-cache' "${url}?_=$(date +%s)" -o "$tmp" 2>/dev/null; then
@@ -1188,6 +1209,70 @@ update_self_script() {
     ln -sf "$target" /usr/local/bin/q 2>/dev/null || true
     ln -sf "$target" /usr/local/bin/Q 2>/dev/null || true
     log "Q-PLUS 脚本已自动更新: v${old_ver:-legacy} -> v${new_ver:-unknown}"
+
+    # 提取本次更新变更说明、代码行数变动与 GitHub 提交记录, 写入日志与最近更新报告
+    local stop_ver="$old_ver" max_sec=5
+    if [ -n "$old_ver" ] && [ "$old_ver" = "$new_ver" ]; then
+        stop_ver=""; max_sec=1
+    fi
+    chg_notes=$(awk -v old_v="$stop_ver" -v max_sec="$max_sec" '
+        index($0, "SCRIPT_CHANGELOG") && index($0, "CHANGELOG_EOF") { in_blk=1; next }
+        /^CHANGELOG_EOF$/ { in_blk=0; exit }
+        !in_blk { next }
+        /^=== v/ {
+            sec_ver=$2; sub(/^v/, "", sec_ver)
+            if (old_v != "" && old_v != "legacy" && old_v != "unknown" && sec_ver == old_v) exit
+            sec_cnt++
+            if (max_sec > 0 && sec_cnt > max_sec) exit
+        }
+        { print }
+    ' "$target" 2>/dev/null || true)
+    if [ -f "$target.bak" ]; then
+        local ol nl add_c=0 del_c=0
+        ol=$(wc -l <"$target.bak" 2>/dev/null | tr -d ' ')
+        nl=$(wc -l <"$target" 2>/dev/null | tr -d ' ')
+        if command -v diff >/dev/null 2>&1; then
+            read -r add_c del_c < <(diff -u "$target.bak" "$target" 2>/dev/null | awk '
+                /^\+\+\+|^---/ { next }
+                /^\+/ { a++ }
+                /^-/  { d++ }
+                END { printf "%d %d\n", a+0, d+0 }
+            ')
+            diff_stat="代码变动: ${ol:-?} 行 -> ${nl:-?} 行 (+${add_c:-0} / -${del_c:-0} 行)"
+        else
+            diff_stat="代码变动: ${ol:-?} 行 -> ${nl:-?} 行"
+        fi
+    fi
+    commits_txt=""
+    if command -v jq >/dev/null 2>&1; then
+        commits_txt=$(curl -fsSL --connect-timeout 3 -m 5 -H 'Accept: application/vnd.github+json' "$commits_api" 2>/dev/null \
+            | jq -r 'if type=="array" then .[:5][] | "  - " + (.sha[0:7]) + " (" + ((.commit.committer.date // "")[0:10]) + ") " + ((.commit.message // "") | split("\n")[0]) else empty end' 2>/dev/null || true)
+    fi
+    {
+        echo "========================================================================"
+        echo "Q-PLUS 脚本更新变更报告: v${old_ver:-legacy} -> v${new_ver:-unknown} ($(date '+%F %T %Z'))"
+        echo "========================================================================"
+        [ -n "${diff_stat:-}" ] && echo "$diff_stat"
+        if [ -n "$chg_notes" ]; then
+            echo ""
+            echo "[版本更新说明]"
+            printf '%s\n' "$chg_notes"
+        fi
+        if [ -n "$commits_txt" ]; then
+            echo ""
+            echo "[GitHub 最近提交记录]"
+            printf '%s\n' "$commits_txt"
+        fi
+    } >"$report_file" 2>/dev/null && chmod 644 "$report_file" 2>/dev/null || true
+
+    [ -n "${diff_stat:-}" ] && log "  $diff_stat"
+    if [ -n "$chg_notes" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && log "  $line"
+        done <<<"$chg_notes"
+    fi
+    log "  详细变更报告已保存: $report_file (随时运行 q changelog 或 q diff 查看)"
+
     "$target" refresh-helpers >/dev/null 2>&1 || log "警告: refresh-helpers 执行失败"
     if [ -f "$CONF_DIR/inbounds.json" ]; then
         "$target" sub >/dev/null 2>&1 || true
@@ -3125,9 +3210,113 @@ manage_teleproxy_autoupdate() {
     fi
 }
 
+# 从指定脚本文件提取新旧版本之间的内嵌更新日志 (纯 POSIX awk, 无需执行新版脚本)
+extract_changelog_from_file() { # extract_changelog_from_file FILE [OLD_VER] [MAX_SECTIONS]
+    local file=$1 old_v=${2:-} max_sec=${3:-5}
+    [ -f "$file" ] || return 0
+    awk -v old_v="$old_v" -v max_sec="$max_sec" '
+        index($0, "SCRIPT_CHANGELOG") && index($0, "CHANGELOG_EOF") { in_blk=1; next }
+        /^CHANGELOG_EOF$/ { in_blk=0; exit }
+        !in_blk { next }
+        /^=== v/ {
+            sec_ver=$2; sub(/^v/, "", sec_ver)
+            if (old_v != "" && old_v != "legacy" && old_v != "unknown" && sec_ver == old_v) exit
+            sec_cnt++
+            if (max_sec > 0 && sec_cnt > max_sec) exit
+        }
+        { print }
+    ' "$file" 2>/dev/null || true
+}
+
+# 统计旧版与新版脚本之间的行数变化与涉及变更的函数列表
+compute_script_diff_stats() { # compute_script_diff_stats OLD_FILE NEW_FILE
+    local old_f=$1 new_f=$2 ol nl add_c=0 del_c=0 funcs=""
+    [ -f "$old_f" ] && [ -f "$new_f" ] || return 0
+    ol=$(wc -l <"$old_f" 2>/dev/null | tr -d ' ')
+    nl=$(wc -l <"$new_f" 2>/dev/null | tr -d ' ')
+    if command -v diff >/dev/null 2>&1; then
+        read -r add_c del_c < <(diff -u "$old_f" "$new_f" 2>/dev/null | awk '
+            /^\+\+\+|^---/ { next }
+            /^\+/ { a++ }
+            /^-/  { d++ }
+            END { printf "%d %d\n", a+0, d+0 }
+        ')
+        funcs=$(diff -u "$old_f" "$new_f" 2>/dev/null | awk '
+            /^[+-][A-Za-z_][A-Za-z0-9_]*\(\)/ {
+                fn=$1; sub(/^[+-]/, "", fn); sub(/\(\).*/, "", fn)
+                if (!seen[fn]++) out = (out ? out ", " : "") fn
+            }
+            END { print out }
+        ')
+        echo "代码变动: ${ol:-?} 行 -> ${nl:-?} 行 (+${add_c:-0} / -${del_c:-0} 行)"
+        [ -n "$funcs" ] && echo "涉及新增/重构函数: ${funcs}"
+    else
+        echo "代码变动: ${ol:-?} 行 -> ${nl:-?} 行 (系统未安装 diff, 仅显示总行数)"
+    fi
+}
+
+# 拉取 GitHub 最近提交记录 (尽力而为, 超时 5s / API 限流时静默跳过)
+fetch_github_commits() { # fetch_github_commits [LIMIT]
+    local limit=${1:-5}
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+    curl -fsSL --connect-timeout 3 -m 5 -H 'Accept: application/vnd.github+json' "$SCRIPT_COMMITS_API" 2>/dev/null \
+        | jq -r --argjson n "$limit" '
+            if type == "array" then
+                .[:$n][] | "  • " + (.sha[0:7]) + " (" + ((.commit.committer.date // "")[0:10]) + ") " + ((.commit.message // "") | split("\n")[0])
+            else empty end
+        ' 2>/dev/null || true
+}
+
+# 查看上一版本备份 (.bak) 与当前脚本之间的代码差异 (diff -u)
+show_script_diff() {
+    local old_f="$SHORTCUT_BIN.bak" new_f="$SHORTCUT_BIN"
+    if [ ! -f "$old_f" ] || [ ! -f "$new_f" ]; then
+        yellow "未找到旧版备份 ($old_f), 仅在发生过至少一次脚本更新后可对比本地代码差异。"
+        return 0
+    fi
+    if cmp -s "$old_f" "$new_f"; then
+        green "当前脚本与旧版备份内容完全一致, 无代码差异。"
+        return 0
+    fi
+    ui_banner "Q-PLUS v${SCRIPT_VERSION}  ·  新旧脚本代码差异 (diff -u)" "$old_f -> $new_f"
+    compute_script_diff_stats "$old_f" "$new_f" | sed 's/^/  /'
+    echo
+    if ! command -v diff >/dev/null 2>&1; then
+        yellow "系统未安装 diffutils (diff 命令), 无法展开逐行代码差异。"
+        return 0
+    fi
+    if [ -t 1 ] && command -v less >/dev/null 2>&1; then
+        diff -u "$old_f" "$new_f" | less -FRX || true
+    else
+        diff -u "$old_f" "$new_f" || true
+    fi
+}
+
+# 查看最近一次脚本更新变更报告与历史版本更新日志
+show_script_changelog() {
+    ui_banner "Q-PLUS v${SCRIPT_VERSION}  ·  版本更新日志与变更记录" "命令: q changelog / q diff"
+    if [ -s "$LAST_UPDATE_REPORT" ]; then
+        echo
+        ui_sec "最近一次更新变更报告" "$LAST_UPDATE_REPORT"
+        sed 's/^/  /' "$LAST_UPDATE_REPORT"
+    fi
+    echo
+    ui_sec "历史版本更新日志" "内置于 q-plus.sh"
+    if [ -n "${SCRIPT_CHANGELOG:-}" ]; then
+        printf '%s\n' "$SCRIPT_CHANGELOG" | sed 's/^/  /'
+    else
+        yellow "  暂无内置版本日志"
+    fi
+    echo
+    ui_hr light
+    if [ -f "$SHORTCUT_BIN.bak" ] && [ -f "$SHORTCUT_BIN" ] && ! cmp -s "$SHORTCUT_BIN.bak" "$SHORTCUT_BIN"; then
+        printf "  ${C_DIM}提示: 执行 ${C_CYAN}q diff${C_DIM} 可查看本次更新与上一版备份 (%s) 的逐行代码差异。${C_RST}\n" "$SHORTCUT_BIN.bak"
+    fi
+}
+
 update_self() {
     command -v curl >/dev/null 2>&1 || pkg_install curl ca-certificates || { red "缺少 curl, 无法更新脚本"; return 1; }
-    local tmp old_ver new_ver
+    local tmp old_ver new_ver stop_ver max_sec=5 chg_notes diff_info commits_txt ans
     mkdir -p /usr/local/bin
     tmp=$(mktemp /usr/local/bin/.q-plus.XXXXXX) || return 1
     purple "正在从 GitHub 获取最新版 Q-PLUS 脚本 (当前: v${SCRIPT_VERSION}) ..."
@@ -3152,6 +3341,7 @@ update_self() {
     if [ -f "$SHORTCUT_BIN" ] && cmp -s "$tmp" "$SHORTCUT_BIN"; then
         rm -f "$tmp"
         green "当前 Q-PLUS 脚本已是最新版本 (v${old_ver}), 无需更新。"
+        printf "  ${C_DIM}提示: 运行 ${C_CYAN}q changelog${C_DIM} 可查看历史版本更新内容。${C_RST}\n"
         return 0
     fi
     [ -f "$SHORTCUT_BIN" ] && cp -p "$SHORTCUT_BIN" "$SHORTCUT_BIN.bak" 2>/dev/null || true
@@ -3188,8 +3378,66 @@ update_self() {
     if [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
         bash "$SHORTCUT_BIN" agh-lock >/dev/null 2>&1 || yellow "警告: AdGuardHome 本地锁定检查未通过, 请执行 sudo q agh-lock"
     fi
-    green "Q-PLUS 脚本已更新: v${old_ver} -> v${new_ver:-latest} (旧版备份: $SHORTCUT_BIN.bak), 正在重新加载面板 ..."
-    sleep 1
+
+    # 汇总并展示本次更新改了什么 (版本更新说明 + 代码改动统计 + GitHub 最近提交)
+    stop_ver="$old_ver"
+    if [ -n "$old_ver" ] && [ "$old_ver" = "$new_ver" ]; then
+        stop_ver=""; max_sec=1
+    fi
+    chg_notes=$(extract_changelog_from_file "$SHORTCUT_BIN" "$stop_ver" "$max_sec")
+    diff_info=""
+    [ -f "$SHORTCUT_BIN.bak" ] && diff_info=$(compute_script_diff_stats "$SHORTCUT_BIN.bak" "$SHORTCUT_BIN")
+    commits_txt=$(fetch_github_commits 5)
+
+    {
+        echo "========================================================================"
+        echo "Q-PLUS 脚本更新变更报告: v${old_ver} -> v${new_ver:-latest} ($(date '+%F %T %Z'))"
+        echo "========================================================================"
+        [ -n "$diff_info" ] && printf '%s\n' "$diff_info"
+        if [ -n "$chg_notes" ]; then
+            echo ""
+            echo "[版本更新说明]"
+            printf '%s\n' "$chg_notes"
+        fi
+        if [ -n "$commits_txt" ]; then
+            echo ""
+            echo "[GitHub 最近提交记录]"
+            printf '%s\n' "$commits_txt"
+        fi
+    } >"$LAST_UPDATE_REPORT" 2>/dev/null && chmod 644 "$LAST_UPDATE_REPORT" 2>/dev/null || true
+
+    echo
+    ui_banner "Q-PLUS 更新完成: v${old_ver} → v${new_ver:-latest}" "旧版备份: $SHORTCUT_BIN.bak"
+    if [ -n "$chg_notes" ]; then
+        echo
+        ui_sec "本次版本更新说明"
+        printf '%s\n' "$chg_notes" | sed 's/^/  /'
+    fi
+    if [ -n "$diff_info" ]; then
+        echo
+        ui_sec "本地代码变动摘要"
+        printf '%s\n' "$diff_info" | sed 's/^/  /'
+    fi
+    if [ -n "$commits_txt" ]; then
+        echo
+        ui_sec "GitHub 最近提交记录"
+        printf '%s\n' "$commits_txt"
+    fi
+    echo
+    ui_hr light
+    if [ -t 0 ]; then
+        if [ -f "$SHORTCUT_BIN.bak" ] && command -v diff >/dev/null 2>&1; then
+            read -rp "$(printf " ${C_CYAN}▸${C_RST} 输入 ${C_YELLOW}d${C_RST} 查看完整代码差异 (diff -u)，直接回车重新加载新版面板: ")" ans || ans=""
+            if [[ $ans == d || $ans == D ]]; then
+                echo
+                show_script_diff
+                echo
+                read -rp "$(printf " ${C_CYAN}▸${C_RST} 按回车重新加载新版面板 ...")" _ || true
+            fi
+        else
+            read -rp "$(printf " ${C_CYAN}▸${C_RST} 按回车重新加载新版面板 ...")" _ || true
+        fi
+    fi
     cleanup_on_exit
     exec bash "$SHORTCUT_BIN"
 }
@@ -6503,11 +6751,11 @@ view_logs() {
         ui_sec "维护与安全日志"
         ui_row2 5 "软件与脚本每日自动更新日志" ""      6 "DNS 看门狗切换日志" ""
         ui_row2 7 "系统安全补丁自动安装日志" ""      8 "系统漏洞 / 安全更新报告" ""
-        ui_row2 9 "多 VPS 同步与汇总中心日志" ""
+        ui_row2 9 "多 VPS 同步与汇总中心日志" ""      10 "脚本版本日志与最近更新变更" "accent"
         echo
         ui_row1 0 "返回主菜单" "" "muted"
         ui_hr light
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-9]: ")" lc || return 0
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择日志 [0-10]: ")" lc || return 0
         echo
         case $lc in
             1)
@@ -6609,6 +6857,20 @@ view_logs() {
                     yellow "暂无多 VPS 同步或汇总中心日志"
                 fi
                 pause
+                ;;
+            10)
+                show_script_changelog
+                if [ -f "$SHORTCUT_BIN.bak" ] && [ -f "$SHORTCUT_BIN" ] && ! cmp -s "$SHORTCUT_BIN.bak" "$SHORTCUT_BIN" && command -v diff >/dev/null 2>&1; then
+                    local _da=""
+                    read -rp "$(printf " ${C_CYAN}▸${C_RST} 输入 ${C_YELLOW}d${C_RST} 查看新旧脚本代码差异 (diff -u)，直接回车返回: ")" _da || _da=""
+                    if [[ $_da == d || $_da == D ]]; then
+                        echo
+                        show_script_diff
+                        pause
+                    fi
+                else
+                    pause
+                fi
                 ;;
             0) return ;;
             *) red "无效选择"; sleep 1 ;;
@@ -7305,10 +7567,10 @@ setup_shortcut() {
 
 print_cli_usage() {
     echo "Q-PLUS v${SCRIPT_VERSION}"
-    echo "用法: q [menu|version|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|traffic|sni|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"
+    echo "用法: q [menu|version|changelog|diff|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|traffic|sni|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"
 }
 
-# 参数预检: --help / --version 或非法子命令直接返回, 不触发 sudo 提权 / 快捷命令覆盖 / 定时器迁移
+# 参数预检: --help / --version / changelog / diff 或非法子命令直接返回, 不触发 sudo 提权 / 快捷命令覆盖 / 定时器迁移
 case "${1:-menu}" in
     -h|--help|help)
         print_cli_usage
@@ -7316,6 +7578,14 @@ case "${1:-menu}" in
         ;;
     -v|--version|version)
         echo "Q-PLUS v${SCRIPT_VERSION}"
+        exit 0
+        ;;
+    changelog|changes)
+        show_script_changelog
+        exit 0
+        ;;
+    diff)
+        show_script_diff
         exit 0
         ;;
     menu|""|auto|hub-auto|join|agh-lock|refresh-helpers|status|doctor|traffic|sni|restart|ports|bbr|sub|push|sync|hub|update|backup|clean|links)
