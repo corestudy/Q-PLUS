@@ -1,4 +1,4 @@
-# Q-PLUS
+# Q-PLUS (`v1.0.1`)
 
 > 跨发行版 Linux VPS 一键代理、多机节点 YAML 自动汇总与安全运维管理脚本（`sing-box` / `AdGuardHome` / `Teleproxy` / `Multi-VPS Hub`）
 
@@ -112,8 +112,11 @@ sudo curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.s
 ### 5. 诊断、安全加固与系统运维命令
 | 命令 | 说明 |
 | :--- | :--- |
+| `q version` / `q -v` | 查看当前 Q-PLUS 脚本版本号（`v1.0.1` 起按语义化版本递增） |
 | `sudo q status` | 显示系统资源、BBR/UDP 状态、核心服务、定时任务与多机汇总状态卡片 |
-| `sudo q doctor` | **一键端到端健康与安全诊断**（校验配置语法、端口暴露审计、DNS 解析与去广告拦截、SNI 测速、BBR、NTP 时钟、Hub `/health`） |
+| `sudo q doctor` | **一键端到端健康与安全诊断**（校验配置语法、端口暴露审计、DNS 解析与去广告拦截、**Reality Target 共享 CDN 偷跑风险与防重放审计**、网卡累计流量、BBR、NTP 时钟、Hub `/health`） |
+| `sudo q traffic` | **网卡流量与 Reality 连接异常审计**（内核级主网卡 RX/TX 流量与日均预警、Reality 端口活跃来源 IP 排行、Target 共享 CDN 检测、`vnstat` 日/月独立统计） |
+| `sudo q sni` | 交互式测速并安全切换 Reality 伪装域名（自动识别并拦截/警告大型共享公共 CDN 域名） |
 | `sudo q agh-lock` | **强制将 AdGuardHome Web 面板与 DNS 锁定至仅本机 `127.0.0.1`**（修复公网 3000/5353 暴露） |
 | `sudo q bbr` | 一键应用按内存自适应的 TCP BBR + QUIC/UDP 缓冲区内核调优 |
 | `sudo q restart` | 一键重启所有已安装服务（`AdGuardHome` / `sing-box` / `Teleproxy` / `q-plus-hub`） |
@@ -225,10 +228,10 @@ sudo tail -f /var/log/sb-autoupdate.log
 ### 1. sing-box 多协议代理（官方 SagerNet 内核）
 - 自动拉取 [SagerNet/sing-box](https://github.com/SagerNet/sing-box) 最新稳定版，内置重试、HTTP/1.1 回退、**GitHub API 限流重定向回退**与官方 **SHA256** 校验。
 - 一键生成三协议入站（三协议独立强密码、`/etc/sing-box/conf` 目录 `700` 与 `inbounds.json` 权限 `600` 加固、systemd `NoNewPrivileges` / `PrivateTmp`、OpenRC `rc_ulimit="-n 1048576"`）：
-  - **VLESS-Reality**（TCP，`xtls-rprx-vision`，`fp=chrome`，**自动 TLS 1.3 测速优选最低延迟 SNI**，支持菜单 `27` 热切换）
+  - **VLESS-Reality**（TCP，`xtls-rprx-vision`，`fp=chrome`，**内置非大型共享公共 CDN、支持 TLS 1.3 + HTTP/2 且覆盖亚太/美西/欧洲的独立基础设施域名池 + DNS CNAME/响应头共享 CDN 风险自动识别**、启用 `max_time_difference: "2m"` 防重放与单一随机 `short_id`，支持 `q sni` / 菜单 `6` 安全热切换，避免未认证回落流量被第三方偷跑）
   - **Hysteria2**（UDP，带 SAN 的自签 P-256 证书 + `pinSHA256` / Mihomo `fingerprint` 证书钉扎，伪装 `https://bing.com`）
   - **TUIC v5**（UDP，BBR 拥塞控制，ALPN `h3`，Mihomo YAML 启用 `fingerprint` 证书钉扎）
-- **原生安全分流策略（菜单 `28`）**：sing-box 1.12+ Rule Actions（`sniff` + 默认拦截 `bittorrent` 防 DMCA 封机 + 默认拦截 `ip_is_private` 防 SSRF）。
+- **原生安全分流策略（菜单 `7`）**：sing-box 1.12+ Rule Actions（`sniff` + 默认拦截 `bittorrent` 防 DMCA 封机 + 默认拦截 `ip_is_private` 防 SSRF）。
 - **纯本地多端订阅与二维码（菜单 `4` / `q sub`）**：本地生成 `url.txt`、Base64 订阅 `sub.b64` 与完整可独立导入的跨平台多设备 Mihomo 配置 `clash-meta.yaml`（Windows / macOS / iOS / Android 多设备共用同一份 YAML），支持终端二维码展示。
 
 ### 2. 多 VPS 节点自动同步与 YAML 统一汇总中心（菜单 `31`）
@@ -261,19 +264,18 @@ sudo tail -f /var/log/sb-autoupdate.log
 
 ---
 
-## 交互式菜单功能一览（主菜单 `0`–`31`）
+## 交互式菜单功能一览（主菜单 `0`–`32`）
 
 | 编号 | 功能 |
 | :--- | :--- |
 | `1` | **傻瓜式一键全套部署**（可选：`1` 单机全套 / `2` 全套 + 汇总中心主机 / `3` 全套 + 自动加入汇总中心） |
-| `2` – `5` | 安装 / 彻底卸载 `sing-box`、查看节点链接/本地订阅/二维码（`4`）、重置凭据/密钥与端口（`5`） |
-| `27` – `28` | 切换 Reality 伪装域名（自动 TLS 1.3 测速，`27`）、安全分流策略（防 BT / 防 SSRF，`28`） |
-| `6` – `9`, `29` | 开启系统每日自动打补丁与内核自动重启（`6`）、立即升级系统（`7`）、漏洞扫描（`8`）、自动配置 Swap（`9`）、开启 BBR + UDP 加速（`29`） |
-| `10` – `14` | 开启/修改/关闭每日自动更新（默认北京时间 `07:30` 与 `07:00` 系统补丁错峰，支持 Q-PLUS 脚本 / sing-box / AGH / Teleproxy 按组件开关）、立即更新各组件与脚本 |
-| `15` – `17` | 安装并接入 `AdGuardHome`（自动锁定 `127.0.0.1` + 并行 DoH + 乐观缓存）、订阅/校验规则与切换模式（`16`）、卸载（`17`） |
-| `18` – `22` | 部署 `Teleproxy`、开启/管理自动更新、查看链接与二维码、立即更新镜像、卸载 |
-| `23` – `26` | 查看需开放端口与协议（`23`）、配置备份与恢复（`24`）、删除备份与清理缓存（`25`）、日志中心（`26`，含 9 类日志） |
-| `30` – `31` | **一键健康与安全诊断 `doctor`**（`30`）、**多 VPS 节点自动同步与 YAML 汇总中心**（`31`，含 10 项 Hub/节点管理与密钥轮换功能） |
+| `2` – `7` | 安装 / 彻底卸载 `sing-box`（`2`/`3`）、查看节点链接/本地订阅/二维码（`4`）、重置凭据/密钥与端口（`5`）、切换 Reality 伪装域名（自动测速 + 共享 CDN 检测，`6`）、安全分流策略（防 BT / 防 SSRF，`7`） |
+| `8` – `12` | 开启系统每日自动打补丁与内核自动重启（`8`）、立即升级系统（`9`）、漏洞扫描（`10`）、自动配置 Swap（`11`）、开启 BBR + UDP 加速（`12`） |
+| `13` – `17` | 开启/修改/关闭每日自动更新（`13`/`14`，默认北京时间 `07:30` 与 `07:00` 系统补丁错峰，按组件开关）、立即更新 sing-box / AdGuardHome / Q-PLUS 脚本（`15`/`16`/`17`） |
+| `18` – `20` | 安装并接入 `AdGuardHome`（`18`，自动锁定 `127.0.0.1` + 并行 DoH + 乐观缓存）、订阅/校验规则与切换模式（`19`）、卸载（`20`） |
+| `21` – `25` | 部署 `Teleproxy`（`21`）、开启/管理自动更新（`22`）、查看链接与二维码（`23`）、立即更新镜像（`24`）、卸载（`25`） |
+| `26` – `29` | 查看需开放端口与协议（`26`）、配置备份与恢复（`27`）、删除备份与清理缓存（`28`）、日志中心（`29`，含 9 类日志） |
+| `30` – `32` | **一键健康与安全诊断 `doctor`**（`30`）、**多 VPS 节点自动同步与 YAML 汇总中心**（`31`，含 10 项 Hub/节点管理与密钥轮换功能）、**网卡流量与 Reality 防偷跑审计**（`32`，含 `vnStat` 一键安装、`iftop` 实时流量与活跃连接来源审计） |
 | `0` | 退出面板 |
 
 ---
@@ -303,3 +305,4 @@ sudo tail -f /var/log/sb-autoupdate.log
 2. **AdGuardHome 安全说明**：Web 面板（`3000`）与 DNS（`5353`）均已强制仅绑定 `127.0.0.1`，禁止开放至公网，管理面板请始终通过上方 SSH 隧道命令访问。
 3. **多机汇总隐私与传输安全**：`merged.yaml` 包含全部节点凭据，切勿上传至公开仓库；如令牌疑似泄露可随时运行 `sudo q hub rotate`（或菜单 `31 -> 6`）轮换密钥；可在 `/etc/q-plus-hub/node-tokens.env` 为单台节点配置隔离推送密钥（`<节点名>=<密钥>`），加入时亦可用 `HUB_TOKEN='<密钥>' sudo -E q join ...` 避免命令行历史记录，建议在汇总中心前配置 Caddy / Nginx 反代 HTTPS 或在 `hub.env` 启用原生 TLS。
 4. **错峰自动更新与重启说明**：定时任务默认按北京时间错峰运行——**`07:00`** 系统安全补丁（含内核更新自动 `reboot`）→ **`07:30`** 软件/脚本每日更新与漏洞扫描（含 `DPkg::Lock::Timeout=120` 锁等待兜底）→ **`07:45`** Teleproxy 独立镜像更新，避免系统重启打断升级或包管理抢锁。
+5. **VLESS-Reality 防回落偷跑说明**：`sing-box` 目前未内置 Xray 的 `limitFallbackUpload` / `limitFallbackDownload` 参数，因此避免使用 Cloudflare / Akamai / Fastly / CloudFront / Azure 等大型共享公共 CDN 作为 Reality Target 至关重要。`v1.0.1` 起默认候选池已全部替换为非共享 CDN 的独立基础设施域名并启用自动风险检测；已有老节点请运行 `sudo q doctor` 检查，若命中风险请执行 `sudo q sni` 更换，并通过菜单 `32` 安装 `vnStat` 独立流量监控及开启云厂商 50%/70%/90% 流量告警。

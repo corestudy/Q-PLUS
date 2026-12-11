@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.1 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
 #   * 一键全套部署: 自动依次执行 sing-box / 系统自动补丁重启 / 软件日更 / AGH / 规则 / Teleproxy / TP自更
-#   * 代理节点    : sing-box (VLESS-Reality / Hysteria2 / TUIC v5, 智能 SNI 测速, 防 BT/SSRF 路由, 本地订阅/二维码)
+#   * 代理节点    : sing-box (VLESS-Reality / Hysteria2 / TUIC v5, 非共享CDN防偷跑 SNI 选优, 防 BT/SSRF 路由, 本地订阅/二维码)
 #   * 网络加速    : 自适应 BBR 拥塞控制 + QUIC/UDP 缓冲区调优 (消除 Hysteria2/TUIC 丢包限速)
 #   * 系统补丁    : 各发行版原生自动安全更新 (每日北京时间 07:00, 内核更新自动重启) + 漏洞扫描
 #   * 软件自动更新: 每日北京时间 07:30 (错峰避开 07:00 系统补丁重启) 自动更新 Q-PLUS / sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
@@ -13,9 +13,9 @@
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
 #   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS + 随机填充 + 容器加固)
 #   * 多节点汇总  : 多 VPS 节点变更自动更新并推送 YAML -> 汇总中心 VPS 自动合并去重 + >1k★ GitHub 主流分流规则 + 一键订阅
-#   * 维护与诊断  : 一键健康诊断 (q doctor)、需开放端口总览、配置备份/恢复、删备份清缓存、凭据重置、自动 Swap、日志查看
+#   * 维护与诊断  : 一键健康诊断 (q doctor)、网卡流量与 Reality 回落防偷跑审计 (q traffic)、需开放端口总览、备份/清理、自动 Swap、日志查看
 #
-# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q status|doctor|sync|hub|sub|bbr|ports|update|restart|backup|clean)
+# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q version|status|doctor|traffic|sni|sync|hub|sub|bbr|ports|update|restart|backup|clean)
 # ============================================================================
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
@@ -23,6 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
+SCRIPT_VERSION="1.0.1"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
 WORK_DIR=/etc/sing-box
@@ -53,14 +54,17 @@ TP_URL_FILE=$TP_DIR/url.txt
 TP_NAME=teleproxy
 TP_IMAGE_DEFAULT=ghcr.io/teleproxy/teleproxy:latest
 
-REALITY_SNI=www.iij.ad.jp
+# 默认 Reality 伪装域名与候选池: 仅内置经实测验证的非大型共享公共 CDN、支持 TLS 1.3 + HTTP/2 (h2)
+# 且覆盖亚太 / 美西 / 欧洲的独立基础设施域名, 避免使用 Cloudflare / Akamai / Fastly / CloudFront / Azure 等共享 CDN
+REALITY_SNI=www.debian.org
 REALITY_SNI_CANDIDATES=(
-    www.microsoft.com
-    gateway.icloud.com
-    www.apple.com
-    www.iij.ad.jp
-    learn.microsoft.com
-    www.amazon.com
+    www.debian.org
+    www.osaka-u.ac.jp
+    www.washington.edu
+    www.postgresql.org
+    www.hetzner.com
+    ethz.ch
+    www.opensuse.org
 )
 REALITY_PBK=""
 BLOCK_BT=1
@@ -1157,7 +1161,7 @@ scan_vuln() {
 update_self_script() {
     local url="https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh"
     local target="/usr/local/bin/q-plus.sh"
-    local tmp
+    local tmp old_ver new_ver
     mkdir -p /usr/local/bin
     tmp=$(mktemp /usr/local/bin/.q-plus.XXXXXX) || return 1
     if ! curl -fsSL "${CURL_RETRY[@]}" -m 30 -H 'Cache-Control: no-cache' "${url}?_=$(date +%s)" -o "$tmp" 2>/dev/null; then
@@ -1172,16 +1176,18 @@ update_self_script() {
         log "Q-PLUS 新版脚本校验未通过, 跳过更新"
         return 1
     fi
+    old_ver=$(awk -F'"' '/^SCRIPT_VERSION=/{print $2; exit}' "$target" 2>/dev/null || true)
+    new_ver=$(awk -F'"' '/^SCRIPT_VERSION=/{print $2; exit}' "$tmp" 2>/dev/null || true)
     if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
         rm -f "$tmp"
-        log "Q-PLUS 脚本已是最新"
+        log "Q-PLUS 脚本已是最新 (v${old_ver:-unknown})"
         return 0
     fi
     [ -f "$target" ] && cp -p "$target" "$target.bak" 2>/dev/null || true
     chmod 755 "$tmp" && mv -f "$tmp" "$target" || { rm -f "$tmp"; log "写入新版 Q-PLUS 脚本失败"; return 1; }
     ln -sf "$target" /usr/local/bin/q 2>/dev/null || true
     ln -sf "$target" /usr/local/bin/Q 2>/dev/null || true
-    log "Q-PLUS 脚本已自动更新至最新版本"
+    log "Q-PLUS 脚本已自动更新: v${old_ver:-legacy} -> v${new_ver:-unknown}"
     "$target" refresh-helpers >/dev/null 2>&1 || log "警告: refresh-helpers 执行失败"
     if [ -f "$CONF_DIR/inbounds.json" ]; then
         "$target" sub >/dev/null 2>&1 || true
@@ -1214,10 +1220,10 @@ case "${1:-all}" in
         scan_vuln || true
         ;;
     all)
-        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script || rc=$?; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 14 可手动更新)"; fi
-        if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update || rc=$?; else log "sing-box 已设为仅手动更新, 跳过 (菜单 12 可手动更新)"; fi
-        if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh || rc=$?; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 13 可手动更新)"; fi
-        if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy || rc=$?; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 21 可手动更新)"; fi
+        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script || rc=$?; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 17 可手动更新)"; fi
+        if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update || rc=$?; else log "sing-box 已设为仅手动更新, 跳过 (菜单 15 可手动更新)"; fi
+        if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh || rc=$?; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 16 可手动更新)"; fi
+        if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy || rc=$?; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 24 可手动更新)"; fi
         if [ -f "$WORK_DIR/sync.env" ] && [ -x /usr/local/bin/q-plus.sh ]; then
             /usr/local/bin/q-plus.sh push >/dev/null 2>&1 && log "已检查并同步节点 YAML 至汇总中心" || log "同步节点 YAML 至汇总中心失败 (下次重试)"
         fi
@@ -1475,19 +1481,99 @@ apply_dns() { # agh | system
     fi
 }
 
-# 探测目标域名是否支持 TLS 1.3 (Reality 要求) 并返回握手延迟(ms)
-probe_reality_sni() { # probe_reality_sni DOMAIN -> 输出延迟(ms), 失败返回 1
-    local host=$1 out t_sec has_ssl=0 rc=0 ms
+# 检测 Reality Target / SNI 是否命中大型共享公共 CDN 或高风险教程大厂域名
+# 返回: 0 = 检测到共享 CDN / 高风险 (并输出原因); 1 = 未发现共享 CDN 特征 (低风险)
+check_sni_cdn_risk() { # check_sni_cdn_risk DOMAIN [PREFETCHED_HDR_FILE]
+    local host hdr_file=${2:-} reason="" cnames="" hdrs=""
+    host=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
+    [ -n "$host" ] || return 1
+
+    # 1. 已知高风险教程默认大厂 / 公共 CDN 域名
+    case "$host" in
+        www.microsoft.com|learn.microsoft.com|update.microsoft.com|www.bing.com|\
+        www.apple.com|gateway.icloud.com|itunes.apple.com|swdist.apple.com|swcdn.apple.com|updates.cdn-apple.com|\
+        www.amazon.com|aws.amazon.com|www.nvidia.com|www.cloudflare.com|speed.cloudflare.com|\
+        addons.mozilla.org|dl.google.com|www.github.com|cdn.jsdelivr.net)
+            echo "热门教程默认大厂/共享 CDN 域名 (易被第三方借用回落偷跑流量)"
+            return 0
+            ;;
+    esac
+
+    # 2. DNS CNAME 链检测共享公共 CDN 特征
+    if command -v dig >/dev/null 2>&1; then
+        cnames=$(dig +time=2 +tries=1 +short "$host" CNAME 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')
+    elif command -v host >/dev/null 2>&1; then
+        cnames=$(host -W 2 -t CNAME "$host" 2>/dev/null | awk '/alias for/{print tolower($NF)}' | tr '\n' ' ')
+    elif command -v nslookup >/dev/null 2>&1; then
+        cnames=$(nslookup -type=CNAME "$host" 2>/dev/null | awk '/canonical name/{print tolower($NF)}' | tr '\n' ' ')
+    fi
+    if [ -n "$cnames" ]; then
+        if grep -qE '(cloudflare|cdn\.cloudflare\.net)' <<<"$cnames"; then
+            reason="CNAME 命中 Cloudflare 共享 CDN"
+        elif grep -qE '(akamai|akamaiedge|akamaitechnologies|edgekey\.net|edgesuite\.net|srip\.net)' <<<"$cnames"; then
+            reason="CNAME 命中 Akamai 共享 CDN"
+        elif grep -qE '(fastly\.net|fastlylb\.net)' <<<"$cnames"; then
+            reason="CNAME 命中 Fastly 共享 CDN"
+        elif grep -qE '(cloudfront\.net)' <<<"$cnames"; then
+            reason="CNAME 命中 AWS CloudFront 共享 CDN"
+        elif grep -qE '(azureedge\.net|azurefd\.net|msecnd\.net|trafficmanager\.net)' <<<"$cnames"; then
+            reason="CNAME 命中 Azure 共享 CDN"
+        elif grep -qE '(edgecastcdn|impervadns|incapdns|b-cdn\.net|alicdn|kunlun|qcloudcdn|cdngslb|cdn77|stackpath|netlify|vercel|adobeaemcloud)' <<<"$cnames"; then
+            reason="CNAME 命中第三方共享 CDN"
+        fi
+        if [ -n "$reason" ]; then
+            echo "$reason"
+            return 0
+        fi
+    fi
+
+    # 3. HTTPS 响应头检测共享公共 CDN 特征 (优先复用已测速抓取的响应头, 避免二次握手)
+    if [ -n "$hdr_file" ] && [ -s "$hdr_file" ]; then
+        hdrs=$(tr -d '\r\0' <"$hdr_file" | tr '[:upper:]' '[:lower:]' || true)
+    elif command -v curl >/dev/null 2>&1; then
+        hdrs=$(LC_ALL=C curl -sSI --tlsv1.3 --connect-timeout 2 -m 3 "https://${host}" 2>/dev/null | tr -d '\r\0' | tr '[:upper:]' '[:lower:]' || true)
+    fi
+    if [ -n "$hdrs" ]; then
+        if grep -qE '^(cf-ray:|cf-cache-status:|server:[[:space:]]*cloudflare)' <<<"$hdrs"; then
+            reason="响应头命中 Cloudflare 共享 CDN"
+        elif grep -qE '^(x-amz-cf-id:|x-amz-cf-pop:|via:.*cloudfront)' <<<"$hdrs"; then
+            reason="响应头命中 AWS CloudFront 共享 CDN"
+        elif grep -qE '^(x-fastly-request-id:|fastly-restarts:|x-served-by:[[:space:]]*cache-)' <<<"$hdrs"; then
+            reason="响应头命中 Fastly 共享 CDN"
+        elif grep -qE '^(x-akamai-|akamai-grn:|server:[[:space:]]*akamaighost)' <<<"$hdrs"; then
+            reason="响应头命中 Akamai 共享 CDN"
+        elif grep -qE '^(x-azure-ref:|x-msedge-ref:)' <<<"$hdrs"; then
+            reason="响应头命中 Azure Front Door / CDN"
+        elif grep -qE '^(x-cdn:[[:space:]]*imperva|x-iinfo:|server:[[:space:]]*bunnycdn)' <<<"$hdrs"; then
+            reason="响应头命中第三方共享 CDN"
+        fi
+        if [ -n "$reason" ]; then
+            echo "$reason"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+# 探测目标域名是否支持 TLS 1.3 (Reality 要求) 并返回握手延迟(ms); 可选保存响应头供 CDN 筛查复用
+probe_reality_sni() { # probe_reality_sni DOMAIN [HDR_OUT_FILE] -> 输出延迟(ms), 失败返回 1
+    local host=$1 hdr_out=${2:-} out t_sec has_ssl=0 rc=0 ms
     if command -v openssl >/dev/null 2>&1; then
         has_ssl=1
         if command -v timeout >/dev/null 2>&1; then
-            out=$(echo | timeout 4 openssl s_client -connect "${host}:443" -servername "$host" -tls1_3 2>/dev/null || true)
+            out=$(echo | timeout 3 openssl s_client -connect "${host}:443" -servername "$host" -tls1_3 -alpn h2,http/1.1 2>/dev/null | tr -d '\0' || true)
         else
-            out=$(echo | openssl s_client -connect "${host}:443" -servername "$host" -tls1_3 2>/dev/null || true)
+            out=$(echo | openssl s_client -connect "${host}:443" -servername "$host" -tls1_3 -alpn h2,http/1.1 2>/dev/null | tr -d '\0' || true)
         fi
         grep -q 'TLSv1\.3' <<<"$out" || return 1
     fi
-    t_sec=$(LC_ALL=C curl -sS --tlsv1.3 -o /dev/null --connect-timeout 3 -m 4 -w '%{time_appconnect}' "https://${host}" 2>/dev/null) || rc=$?
+    if [ -n "$hdr_out" ]; then
+        : >"$hdr_out" 2>/dev/null || true
+        t_sec=$(LC_ALL=C curl -sS --tlsv1.3 -D "$hdr_out" -o /dev/null --connect-timeout 3 -m 4 -w '%{time_appconnect}' "https://${host}" 2>/dev/null) || rc=$?
+    else
+        t_sec=$(LC_ALL=C curl -sS --tlsv1.3 -o /dev/null --connect-timeout 3 -m 4 -w '%{time_appconnect}' "https://${host}" 2>/dev/null) || rc=$?
+    fi
     if [ "$rc" -eq 0 ] && [[ $t_sec =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
         ms=$(LC_ALL=C awk -v t="$t_sec" 'BEGIN{printf "%d\n", t * 1000}')
         if [ "${ms:-0}" -gt 0 ]; then
@@ -1503,48 +1589,70 @@ probe_reality_sni() { # probe_reality_sni DOMAIN -> 输出延迟(ms), 失败返�
 }
 
 select_best_sni() { # select_best_sni [auto] -> 写入 REALITY_SNI
-    local mode=${1:-interactive} d ms best="" best_ms=999999 idx=1 inp
+    local mode=${1:-interactive} d ms risk best_safe="" best_safe_ms=999999 best_any="" best_any_ms=999999 best="" best_ms=999999 idx=1 inp hdr_tmp=""
     local ok_domains=() ok_ms=()
-    purple "正在测速并验证 TLS 1.3 Reality 伪装域名 ..."
+    hdr_tmp=$(mktemp /tmp/.q-sni-hdr.XXXXXX 2>/dev/null || true)
+    purple "正在测速、验证 TLS 1.3 并筛查共享 CDN 风险 (防范 Reality 未认证回落流量偷跑) ..."
     for d in "${REALITY_SNI_CANDIDATES[@]}"; do
-        if ms=$(probe_reality_sni "$d"); then
+        if ms=$(probe_reality_sni "$d" "$hdr_tmp"); then
             ok_domains+=("$d"); ok_ms+=("$ms")
-            if [ "$ms" -lt "$best_ms" ]; then best=$d; best_ms=$ms; fi
-            [ "$mode" != auto ] && printf "  %d. %-24s ${C_GREEN}TLS 1.3 可用${C_RST} (${ms}ms)\n" "$idx" "$d"
+            if [ "$ms" -lt "$best_any_ms" ]; then best_any=$d; best_any_ms=$ms; fi
+            if risk=$(check_sni_cdn_risk "$d" "$hdr_tmp"); then
+                [ "$mode" != auto ] && printf "  %d. %-22s ${C_YELLOW}TLS 1.3 可用${C_RST} (%4sms)  ${C_YELLOW}[⚠ %s]${C_RST}\n" "$idx" "$d" "$ms" "$risk"
+            else
+                if [ "$ms" -lt "$best_safe_ms" ]; then best_safe=$d; best_safe_ms=$ms; fi
+                [ "$mode" != auto ] && printf "  %d. %-22s ${C_GREEN}TLS 1.3 可用${C_RST} (%4sms)  ${C_GREEN}[非共享CDN]${C_RST}\n" "$idx" "$d" "$ms"
+            fi
             idx=$((idx + 1))
         fi
     done
     local all_failed=0
-    if [ -z "$best" ]; then
-        best=www.iij.ad.jp
+    if [ -n "$best_safe" ]; then
+        best=$best_safe; best_ms=$best_safe_ms
+    elif [ -n "$best_any" ]; then
+        best=$best_any; best_ms=$best_any_ms
+    else
+        best=www.debian.org
         all_failed=1
     fi
     if [ "$mode" = auto ]; then
+        [ -n "$hdr_tmp" ] && rm -f "$hdr_tmp"
         REALITY_SNI=$best
         if [ "$all_failed" -eq 1 ]; then
-            yellow "未能测通候选 SNI, 使用默认 Reality SNI: ${REALITY_SNI}"
+            yellow "未能测通候选 SNI, 使用默认非共享 CDN Reality SNI: ${REALITY_SNI}"
         else
-            green "已自动选定最低延迟 Reality SNI: ${REALITY_SNI} (${best_ms}ms)"
+            green "已自动选定低风险最优 Reality SNI: ${REALITY_SNI} (${best_ms}ms, 已规避大型共享公共 CDN)"
         fi
         return 0
     fi
     echo
-    read -rp "选择编号 (回车默认最优: ${best}) 或直接输入自定义 TLS 1.3 域名: " inp
+    printf "  ${C_DIM}安全提示: 请勿照搬微软/苹果/英伟达/Cloudflare/Akamai/Fastly/CloudFront 等共享 CDN 域名作为 Target${C_RST}\n"
+    read -rp "选择编号 (回车默认安全最优: ${best}) 或直接输入自定义 TLS 1.3 域名: " inp
     if [ -z "$inp" ]; then
         REALITY_SNI=$best
     elif [[ $inp =~ ^[0-9]+$ ]] && [ "$inp" -ge 1 ] && [ "$inp" -le "${#ok_domains[@]}" ]; then
         REALITY_SNI=${ok_domains[$((inp - 1))]}
     elif [[ $inp =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
-        if probe_reality_sni "$inp" >/dev/null 2>&1; then
-            REALITY_SNI=$inp
+        if ! probe_reality_sni "$inp" "$hdr_tmp" >/dev/null 2>&1; then
+            yellow "警告: $inp 未通过 TLS 1.3 探测 (可能无法正常握手)"
+        fi
+        if risk=$(check_sni_cdn_risk "$inp" "$hdr_tmp"); then
+            red "安全警告: $inp 检测到高风险特征 -> $risk"
+            yellow "使用共享公共 CDN 作为 Reality Target 可能导致未认证回落连接被第三方滥用偷跑 VPS 流量!"
+            if ask_yn "仍强制使用 $inp 作为 Reality 伪装域名? [y/N]" n; then
+                REALITY_SNI=$inp
+            else
+                yellow "已取消高风险域名, 改用安全最优域名: $best"
+                REALITY_SNI=$best
+            fi
         else
-            yellow "警告: $inp 未通过 TLS 1.3 探测, 仍按输入使用"
             REALITY_SNI=$inp
         fi
     else
-        yellow "输入无效, 使用最优域名: $best"
+        yellow "输入无效, 使用安全最优域名: $best"
         REALITY_SNI=$best
     fi
+    [ -n "$hdr_tmp" ] && rm -f "$hdr_tmp"
     green "当前选定 Reality SNI: $REALITY_SNI"
 }
 
@@ -1665,7 +1773,7 @@ EOF
             chmod 600 "$SUB_FILE"
         fi
         cat >"$CLASH_FILE" <<EOF
-# Q-PLUS 本地生成的跨平台多设备通用 Mihomo / Clash Meta 配置 (可直接导入 Windows / macOS / iOS / Android 多设备共用)
+# Q-PLUS v${SCRIPT_VERSION} 本地生成的跨平台多设备通用 Mihomo / Clash Meta 配置 (可直接导入 Windows / macOS / iOS / Android 多设备共用)
 mixed-port: 7890
 allow-lan: false
 bind-address: '*'
@@ -1894,7 +2002,8 @@ EOF
           "enabled": true,
           "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
           "private_key": "$private_key",
-          "short_id": ["$short_id"]
+          "short_id": ["$short_id"],
+          "max_time_difference": "2m"
         }
       }
     },
@@ -2174,7 +2283,9 @@ change_reality_sni() {
     tmp=$(mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
     if ! jq --arg sni "$REALITY_SNI" '
         (.inbounds[] | select(.tag=="vless-reality")) |= (
-            .tls.server_name = $sni | .tls.reality.handshake.server = $sni
+            .tls.server_name = $sni
+            | .tls.reality.handshake.server = $sni
+            | .tls.reality.max_time_difference = (.tls.reality.max_time_difference // "2m")
         )' "$f" >"$tmp"; then
         rm -f "$tmp" "$f.bak"; red "修改 Reality SNI 失败"; return 1
     fi
@@ -2403,10 +2514,10 @@ EOF
         pacman)
             yellow "Arch Linux 为滚动发行版, 官方不建议无人值守自动全量升级 (pacman -Syu)。"
             if [ "$mode" = auto ]; then
-                yellow "自动部署模式默认跳过 Arch 无人值守 pacman -Syu (如需开启请手动进入菜单 6 确认)。"
+                yellow "自动部署模式默认跳过 Arch 无人值守 pacman -Syu (如需开启请手动进入菜单 8 确认)。"
                 return 0
             fi
-            yellow "建议定期手动执行菜单第 7 项升级, 或确认要开启每周自动升级。"
+            yellow "建议定期手动执行菜单第 9 项升级, 或确认要开启每周自动升级。"
             ask_yn "仍要开启每周日 07:00 (北京时间) 自动执行 pacman -Syu (内核更新后自动重启)? [y/N]" n || return 0
             if [ "$INIT_SYS" = systemd ]; then
                 cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
@@ -2526,7 +2637,7 @@ scan_vuln() {
     ensure_helpers
     bash "$LIB_DIR/autoupdate.sh" scan
     echo
-    yellow "修复方法: 执行主菜单第 7 项『立即升级系统软件』, 随后重新扫描。"
+    yellow "修复方法: 执行主菜单第 9 项『立即升级系统软件』, 随后重新扫描。"
 }
 
 # ============================================================================
@@ -2907,7 +3018,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
         systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
     echo "  说明: sing-box 与 Teleproxy 升级失败会自动回滚; 下载失败会自动重试并校验 SHA256。"
-    echo "  日志: $UPD_LOG (主菜单选 26 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 29 查看)"
 }
 
 disable_sw_autoupdate() {
@@ -2916,7 +3027,7 @@ disable_sw_autoupdate() {
     else
         cron_del autoupdate
     fi
-    yellow "已关闭每日软件与脚本自动更新定时任务 (不影响第 6 项的系统安全补丁自动安装)"
+    yellow "已关闭每日软件与脚本自动更新定时任务 (不影响第 8 项的系统安全补丁自动安装)"
 }
 
 update_singbox_now() {
@@ -2983,7 +3094,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-teleproxy-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
-    echo "  日志: $UPD_LOG (主菜单选 26 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 29 查看)"
 }
 
 disable_teleproxy_autoupdate() {
@@ -3016,10 +3127,10 @@ manage_teleproxy_autoupdate() {
 
 update_self() {
     command -v curl >/dev/null 2>&1 || pkg_install curl ca-certificates || { red "缺少 curl, 无法更新脚本"; return 1; }
-    local tmp
+    local tmp old_ver new_ver
     mkdir -p /usr/local/bin
     tmp=$(mktemp /usr/local/bin/.q-plus.XXXXXX) || return 1
-    purple "正在从 GitHub 获取最新版 Q-PLUS 脚本 ..."
+    purple "正在从 GitHub 获取最新版 Q-PLUS 脚本 (当前: v${SCRIPT_VERSION}) ..."
     if ! curl -fsSL --retry 3 -m 30 -H 'Cache-Control: no-cache' "${SCRIPT_URL}?_=$(date +%s)" -o "$tmp"; then
         rm -f "$tmp"
         red "下载失败, 请检查服务器到 GitHub 的网络连接 ($SCRIPT_URL)"
@@ -3036,9 +3147,11 @@ update_self() {
         red "新版脚本语法检查未通过, 已中止更新"
         return 1
     fi
+    old_ver=${SCRIPT_VERSION:-legacy}
+    new_ver=$(awk -F'"' '/^SCRIPT_VERSION=/{print $2; exit}' "$tmp" 2>/dev/null || true)
     if [ -f "$SHORTCUT_BIN" ] && cmp -s "$tmp" "$SHORTCUT_BIN"; then
         rm -f "$tmp"
-        green "当前 Q-PLUS 脚本已是最新版本, 无需更新。"
+        green "当前 Q-PLUS 脚本已是最新版本 (v${old_ver}), 无需更新。"
         return 0
     fi
     [ -f "$SHORTCUT_BIN" ] && cp -p "$SHORTCUT_BIN" "$SHORTCUT_BIN.bak" 2>/dev/null || true
@@ -3075,7 +3188,7 @@ update_self() {
     if [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
         bash "$SHORTCUT_BIN" agh-lock >/dev/null 2>&1 || yellow "警告: AdGuardHome 本地锁定检查未通过, 请执行 sudo q agh-lock"
     fi
-    green "Q-PLUS 脚本已更新至最新版本 (旧版备份: $SHORTCUT_BIN.bak), 正在重新加载面板 ..."
+    green "Q-PLUS 脚本已更新: v${old_ver} -> v${new_ver:-latest} (旧版备份: $SHORTCUT_BIN.bak), 正在重新加载面板 ..."
     sleep 1
     cleanup_on_exit
     exec bash "$SHORTCUT_BIN"
@@ -3123,7 +3236,7 @@ agh_sanity() {
 }
 
 agh_allowlist() {
-    local domains=(github.com githubusercontent.com ghcr.io docker.io debian.org ubuntu.com alpinelinux.org fedoraproject.org rockylinux.org almalinux.org archlinux.org opensuse.org adguard.com adtidy.org cloudflare.com iij.ad.jp bing.com anti-ad.net)
+    local domains=(github.com githubusercontent.com ghcr.io docker.io debian.org ubuntu.com alpinelinux.org fedoraproject.org rockylinux.org almalinux.org archlinux.org opensuse.org osaka-u.ac.jp washington.edu hetzner.com postgresql.org ethz.ch adguard.com adtidy.org cloudflare.com iij.ad.jp bing.com anti-ad.net)
     local add rules
     agh_call GET /filtering/status
     [ "$AGH_CODE" = 200 ] || return 1
@@ -3194,7 +3307,7 @@ agh_choose_mode() {
 }
 
 agh_rules_menu() {
-    [ -f "$(agh_curlrc_path)" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome (菜单 15)"; return 1; }
+    [ -f "$(agh_curlrc_path)" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome (菜单 18)"; return 1; }
     agh_choose_mode
     agh_subscribe
 }
@@ -3445,7 +3558,7 @@ setup_agh() { # setup_agh [auto]
         agh_lock_local quiet || true
         if [ ! -f "$(agh_curlrc_path)" ]; then
             if [ "$mode" = auto ]; then
-                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 15 输入管理员账号密码"
+                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 18 输入管理员账号密码"
                 return 1
             fi
             read -rp "AdGuardHome 管理员用户名: " u
@@ -3607,7 +3720,7 @@ EOF
     fi
     echo
     echo "测试拦截 (被拦截的域名应返回空或 0.0.0.0): dig +short @127.0.0.1 -p $AGH_DNS_PORT doubleclick.net"
-    [ "${AGH_RULE_MODE:-full}" = full ] && yellow "提示: 标准模式两份规则合计约 34 万条, AdGuardHome 约占 90MB 内存; 小内存机器可用菜单 16 切换为轻量模式。"
+    [ "${AGH_RULE_MODE:-full}" = full ] && yellow "提示: 标准模式两份规则合计约 34 万条, AdGuardHome 约占 90MB 内存; 小内存机器可用菜单 19 切换为轻量模式。"
 }
 
 uninstall_agh() {
@@ -3689,7 +3802,7 @@ ensure_docker() {
 install_teleproxy() { # install_teleproxy [auto]
     local mode=${1:-interactive}
     if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
-        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 21)"
+        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 24)"
         return 0
     fi
 
@@ -5900,7 +6013,7 @@ run_doctor() {
     doc_warn() { printf "  ${C_YELLOW}[WARN]${C_RST} %s\n" "$*"; warn=$((warn + 1)); }
     doc_fail() { printf "  ${C_RED}[FAIL]${C_RST} %s\n" "$*"; fail=$((fail + 1)); }
 
-    ui_banner "Q-PLUS  ·  端到端健康与安全诊断 (doctor)" "自动检测服务 / 安全 / DNS / BBR / 时钟"
+    ui_banner "Q-PLUS v${SCRIPT_VERSION}  ·  端到端健康与安全诊断 (doctor)" "自动检测服务 / 安全 / DNS / BBR / 流量"
 
     # 1. 核心服务与配置校验
     echo
@@ -6012,7 +6125,7 @@ run_doctor() {
                 if [ "$rl" = "0" ] && [ "$opt" = "true" ]; then
                     doc_ok "AdGuardHome DNS 已优化 (ratelimit=0, optimistic_cache=true, mode=$um)"
                 else
-                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 16 可自动应用调优)"
+                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 19 可自动应用调优)"
                 fi
             elif [ "$AGH_CODE" != 200 ]; then
                 doc_warn "AdGuardHome API /dns_info 查询失败 (HTTP $AGH_CODE, 请检查 $(agh_curlrc_path))"
@@ -6022,17 +6135,40 @@ run_doctor() {
         doc_warn "AdGuardHome 未运行, 跳过 DNS 检测"
     fi
 
-    # 4. Reality SNI 与内核网络 (BBR + UDP 缓冲区)
+    # 4. Reality SNI 防回落偷跑审计与内核网络 (BBR + UDP 缓冲区)
     echo
-    ui_sec "4. Reality 伪装连通性与内核网络加速"
+    ui_sec "4. Reality 伪装安全审计 (防回落偷跑) 与内核加速"
     if [ -f "$CONF_DIR/inbounds.json" ] && command -v jq >/dev/null 2>&1; then
-        local sni ms
+        local sni target mtd empty_sid ms cdn_risk doc_hdr_tmp=""
         sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name // empty' "$CONF_DIR/inbounds.json")
+        target=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.handshake.server // empty' "$CONF_DIR/inbounds.json")
+        mtd=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.max_time_difference // empty' "$CONF_DIR/inbounds.json")
+        empty_sid=$(jq -r '[.inbounds[] | select(.tag=="vless-reality") | .tls.reality.short_id[]? | select(.=="")] | length' "$CONF_DIR/inbounds.json" 2>/dev/null || echo 0)
         if [ -n "$sni" ]; then
-            if ms=$(probe_reality_sni "$sni"); then
+            doc_hdr_tmp=$(mktemp /tmp/.q-doc-hdr.XXXXXX 2>/dev/null || true)
+            if ms=$(probe_reality_sni "$sni" "$doc_hdr_tmp"); then
                 doc_ok "Reality SNI ($sni) 支持 TLS 1.3 且连通正常 (延迟 ${ms}ms)"
             else
-                doc_fail "Reality SNI ($sni) TLS 1.3 探测失败, 建议通过菜单 27 切换伪装域名"
+                doc_fail "Reality SNI ($sni) TLS 1.3 探测失败, 建议通过菜单 6 或 q sni 切换伪装域名"
+            fi
+            if [ -n "$target" ] && [ "$target" != "$sni" ]; then
+                doc_warn "Reality server_name ($sni) 与 handshake.server ($target) 不一致, 建议通过菜单 6 统一"
+                [ -n "$doc_hdr_tmp" ] && : >"$doc_hdr_tmp"
+            fi
+            local check_host=${target:-$sni}
+            if cdn_risk=$(check_sni_cdn_risk "$check_host" "$doc_hdr_tmp"); then
+                doc_warn "安全风险: Reality Target ($check_host) 命中 ${cdn_risk}; 存在未认证回落流量被第三方偷跑风险, 请运行 sudo q sni 或菜单 6 更换非共享 CDN 域名"
+            else
+                doc_ok "Reality Target ($check_host) 未命中大型共享公共 CDN (降低未认证回落被滥用风险)"
+            fi
+            [ -n "$doc_hdr_tmp" ] && rm -f "$doc_hdr_tmp"
+            if [ "${empty_sid:-0}" -gt 0 ]; then
+                doc_warn "Reality short_id 包含空字符串 \"\", 建议通过菜单 5 重置凭据仅保留随机 short_id"
+            fi
+            if [ -n "$mtd" ]; then
+                doc_ok "Reality 防重放时间窗已启用 (max_time_difference=${mtd})"
+            else
+                doc_warn "Reality 未启用 max_time_difference 防重放校验 (运行菜单 6 切换域名或重新生成配置即可补齐)"
             fi
         fi
     fi
@@ -6044,7 +6180,7 @@ run_doctor() {
     if [ "$cc" = bbr ] && [ "$rmem_mb" -ge 8 ]; then
         doc_ok "内核网络加速已生效: BBR (${qdisc}) | UDP rmem_max=${rmem_mb} MiB"
     else
-        doc_warn "内核网络尚未充分调优 (cc=${cc}, qdisc=${qdisc}, rmem_max=${rmem_mb} MiB; 运行菜单 29 或 q bbr 优化)"
+        doc_warn "内核网络尚未充分调优 (cc=${cc}, qdisc=${qdisc}, rmem_max=${rmem_mb} MiB; 运行菜单 12 或 q bbr 优化)"
     fi
 
     # 5. 系统时钟同步 (对 Reality / Fake-TLS 至关重要) 与资源状态
@@ -6063,9 +6199,30 @@ run_doctor() {
     local mem_mb sw_mb
     mem_mb=$(get_mem_mb); sw_mb=$(get_swap_mb)
     if [ "$mem_mb" -le 1024 ] && [ "$sw_mb" -eq 0 ]; then
-        doc_warn "小内存机器 (${mem_mb} MiB) 未开启 Swap, 建议运行菜单 9 防止 OOM"
+        doc_warn "小内存机器 (${mem_mb} MiB) 未开启 Swap, 建议运行菜单 11 防止 OOM"
     else
         doc_ok "内存 ${mem_mb} MiB / Swap ${sw_mb} MiB / 根分区剩余 $(get_disk_avail)"
+    fi
+
+    # 网卡累计流量与独立流量监控检查 (防范 Reality 回落偷跑流量不易察觉)
+    local d_iface d_rx d_tx d_tot d_up_s d_avg_gb
+    d_iface=$(get_primary_iface)
+    if [ -n "$d_iface" ] && [ -r "/sys/class/net/${d_iface}/statistics/rx_bytes" ]; then
+        d_rx=$(cat "/sys/class/net/${d_iface}/statistics/rx_bytes" 2>/dev/null || echo 0)
+        d_tx=$(cat "/sys/class/net/${d_iface}/statistics/tx_bytes" 2>/dev/null || echo 0)
+        d_tot=$(LC_ALL=C awk -v r="$d_rx" -v t="$d_tx" 'BEGIN{printf "%.0f", r + t}')
+        d_up_s=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+        d_avg_gb=$(LC_ALL=C awk -v t="$d_tot" -v s="$d_up_s" 'BEGIN{ if(s<3600) s=3600; printf "%.1f", (t/1073741824.0)/(s/86400.0) }')
+        if LC_ALL=C awk -v a="$d_avg_gb" 'BEGIN{exit !(a >= 50.0)}'; then
+            doc_warn "网卡 ${d_iface} 开机累计流量 $(fmt_bytes "$d_tot") (折合日均 ${d_avg_gb} GiB/天, 偏高! 请运行 sudo q traffic 排查异常连接)"
+        else
+            doc_ok "网卡 ${d_iface} 开机累计流量: RX $(fmt_bytes "$d_rx") / TX $(fmt_bytes "$d_tx") (合计 $(fmt_bytes "$d_tot"), 详情: q traffic)"
+        fi
+    fi
+    if command -v vnstat >/dev/null 2>&1; then
+        doc_ok "已安装 vnStat 独立网卡流量监控 (运行 sudo q traffic 或 vnstat -d 查看日/月统计)"
+    else
+        doc_warn "未安装 vnStat 独立网卡流量监控 (建议通过菜单 32 安装, 并开启 VPS 厂商 50%/70%/90% 流量告警)"
     fi
 
     if [ -f "$HUB_ENV" ]; then
@@ -6109,6 +6266,193 @@ run_doctor() {
     ui_hr light
     printf "  诊断汇总: ${C_GREEN}PASS %d${C_RST}  │  ${C_YELLOW}WARN %d${C_RST}  │  ${C_RED}FAIL %d${C_RST}\n" "$pass" "$warn" "$fail"
     [ "$fail" -eq 0 ]
+}
+
+# ============================================================================
+# 网卡流量与 Reality 连接异常审计 (防范未认证回落流量偷跑)
+# ============================================================================
+fmt_bytes() {
+    LC_ALL=C awk -v b="${1:-0}" 'BEGIN{
+        if (b >= 1099511627776) printf "%.2f TiB", b/1099511627776;
+        else if (b >= 1073741824) printf "%.2f GiB", b/1073741824;
+        else if (b >= 1048576) printf "%.2f MiB", b/1048576;
+        else if (b >= 1024) printf "%.1f KiB", b/1024;
+        else printf "%d B", b;
+    }'
+}
+
+get_primary_iface() {
+    local iface=""
+    if command -v ip >/dev/null 2>&1; then
+        iface=$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    fi
+    if [ -z "$iface" ] && [ -d /sys/class/net ]; then
+        local d n
+        for d in /sys/class/net/*; do
+            n=$(basename "$d")
+            case "$n" in lo|docker*|br-*|veth*|virbr*|tun*|tap*|wg*|tailscale*) continue ;; esac
+            iface=$n; break
+        done
+    fi
+    echo "$iface"
+}
+
+install_vnstat() {
+    if command -v vnstat >/dev/null 2>&1; then
+        green "vnStat 已安装 ($(vnstat --version 2>/dev/null | head -n 1))"
+    else
+        purple "正在安装 vnStat 独立网卡流量监控 ..."
+        pkg_install vnstat || { red "安装 vnstat 失败 (CentOS/Rocky/Alma 可先启用 EPEL 仓库后重试)"; return 1; }
+    fi
+    local iface
+    iface=$(get_primary_iface)
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl enable --now vnstat >/dev/null 2>&1 || systemctl enable --now vnstatd >/dev/null 2>&1 || true
+    elif [ "$INIT_SYS" = openrc ]; then
+        rc-update add vnstatd default >/dev/null 2>&1 || rc-update add vnstat default >/dev/null 2>&1 || true
+        rc-service vnstatd start >/dev/null 2>&1 || rc-service vnstat start >/dev/null 2>&1 || true
+    fi
+    if [ -n "$iface" ]; then
+        vnstat --add -i "$iface" >/dev/null 2>&1 || vnstat -u -i "$iface" >/dev/null 2>&1 || true
+    fi
+    green "vnStat 独立网卡流量监控已就绪! 采集几分钟后可执行 vnstat -d (按日) / vnstat -m (按月) 或 sudo q traffic 查看。"
+}
+
+show_traffic_audit() {
+    load_state
+    local iface rx=0 tx=0 tot=0 up_sec=0 up_str avg_gb
+    iface=$(get_primary_iface)
+    ui_banner "Q-PLUS v${SCRIPT_VERSION}  ·  网卡流量与 Reality 连接审计" "防范未认证回落流量偷跑"
+
+    echo
+    ui_sec "1. 主网卡累计流量 (内核级真实统计, 不依赖代理面板)"
+    if [ -n "$iface" ] && [ -r "/sys/class/net/${iface}/statistics/rx_bytes" ]; then
+        rx=$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)
+        tx=$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)
+        tot=$(LC_ALL=C awk -v r="$rx" -v t="$tx" 'BEGIN{printf "%.0f", r + t}')
+        up_sec=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+        up_str=$(LC_ALL=C awk -v s="$up_sec" 'BEGIN{ d=int(s/86400); h=int((s%86400)/3600); m=int((s%3600)/60); printf "%d天%d小时%d分", d, h, m }')
+        avg_gb=$(LC_ALL=C awk -v t="$tot" -v s="$up_sec" 'BEGIN{ if(s<3600) s=3600; printf "%.2f", (t/1073741824.0)/(s/86400.0) }')
+        printf "  主网卡: ${C_CYAN}%s${C_RST}  │  开机时长: %s\n" "$iface" "$up_str"
+        printf "  接收 (RX): ${C_GREEN}%s${C_RST}  │  发送 (TX): ${C_GREEN}%s${C_RST}  │  合计: ${C_BOLD}%s${C_RST} (折合日均 ${C_YELLOW}%s GiB/天${C_RST})\n" \
+            "$(fmt_bytes "$rx")" "$(fmt_bytes "$tx")" "$(fmt_bytes "$tot")" "$avg_gb"
+        if LC_ALL=C awk -v a="$avg_gb" 'BEGIN{exit !(a >= 50.0)}'; then
+            yellow "  ⚠ 警告: 折合日均流量 >= 50 GiB/天! 若个人未高强度使用, 请立即检查下方活跃连接与 Reality Target!"
+        fi
+    else
+        yellow "  未能识别主网卡流量统计文件"
+    fi
+
+    echo
+    ui_sec "2. Reality 回落 Target 安全核查与活跃连接审计"
+    local v_port="" v_sni="" v_target="" v_mtd="" cdn_risk=""
+    if [ -f "$CONF_DIR/inbounds.json" ] && command -v jq >/dev/null 2>&1; then
+        v_port=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .listen_port // empty' "$CONF_DIR/inbounds.json")
+        v_sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name // empty' "$CONF_DIR/inbounds.json")
+        v_target=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.handshake.server // empty' "$CONF_DIR/inbounds.json")
+        v_mtd=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.max_time_difference // empty' "$CONF_DIR/inbounds.json")
+        printf "  监听端口: ${C_CYAN}%s/tcp${C_RST}  │  SNI: %s  │  Target: %s  │  防重放: %s\n" \
+            "${v_port:-未知}" "${v_sni:-未知}" "${v_target:-未知}" "${v_mtd:-未启用}"
+        local chk=${v_target:-$v_sni}
+        if [ -n "$chk" ]; then
+            if cdn_risk=$(check_sni_cdn_risk "$chk"); then
+                printf "  Target 风险: ${C_RED}[高风险]${C_RST} %s\n" "$cdn_risk"
+                yellow "  -> 请立即运行 sudo q sni (或菜单 6) 更换为非大型共享公共 CDN 域名!"
+            else
+                printf "  Target 风险: ${C_GREEN}[低风险]${C_RST} 未命中大型共享公共 CDN 特征\n"
+            fi
+        fi
+    else
+        yellow "  尚未安装 sing-box ($CONF_DIR/inbounds.json 不存在)"
+    fi
+
+    if command -v ss >/dev/null 2>&1; then
+        local sb_cnt=0 v_cnt=0 top_ips=""
+        sb_cnt=$(ss -Htnp state established 2>/dev/null | grep -c 'sing-box' || true)
+        printf "  sing-box 当前已建立 TCP 连接总数: ${C_CYAN}%s${C_RST}\n" "${sb_cnt:-0}"
+        if [[ ${v_port:-} =~ ^[0-9]+$ ]]; then
+            v_cnt=$(ss -Htn state established "( sport = :${v_port} )" 2>/dev/null | wc -l | tr -d ' ')
+            printf "  Reality 端口 (:%s) 当前已建立入站连接数: ${C_CYAN}%s${C_RST}\n" "$v_port" "${v_cnt:-0}"
+            top_ips=$(ss -Htn state established "( sport = :${v_port} )" 2>/dev/null | awk '{
+                p=$NF; sub(/:[^:]+$/, "", p); gsub(/^\[|\]$/, "", p); sub(/^::ffff:/, "", p);
+                if (p != "") c[p]++
+            } END { for (ip in c) printf "%6d  %s\n", c[ip], ip }' | sort -rn | head -n 8)
+            if [ -n "$top_ips" ]; then
+                printf "  ${C_DIM}Reality 入站来源 IP 排行 (连接数 / 来源 IP, 排查陌生异常 IP):${C_RST}\n"
+                while IFS= read -r line; do
+                    printf "    %s\n" "$line"
+                done <<<"$top_ips"
+            else
+                printf "  ${C_DIM}(当前无活跃 Reality 入站连接)${C_RST}\n"
+            fi
+        fi
+    else
+        yellow "  系统未安装 ss (iproute2), 跳过活跃连接排查"
+    fi
+
+    echo
+    ui_sec "3. vnStat 独立日/月网卡流量统计"
+    if command -v vnstat >/dev/null 2>&1; then
+        local vn_d vn_m
+        vn_d=$(vnstat -d 5 2>/dev/null || vnstat -d 2>/dev/null || true)
+        vn_m=$(vnstat -m 3 2>/dev/null || vnstat -m 2>/dev/null || true)
+        if [ -n "$vn_d" ]; then
+            printf '%s\n' "$vn_d" | sed 's/^/  /'
+        else
+            yellow "  vnStat 数据库正在初始化中, 请稍后几分钟再查看"
+        fi
+        if [ -n "$vn_m" ]; then
+            echo
+            printf '%s\n' "$vn_m" | sed 's/^/  /'
+        fi
+    else
+        yellow "  未安装 vnStat (可在菜单 32 中一键安装, 实现独立于代理软件的日/月网卡流量监控)"
+    fi
+
+    echo
+    ui_hr light
+    printf "  ${C_DIM}安全说明: sing-box 暂未内置 Xray 的 limitFallbackUpload/Download 参数;${C_RST}\n"
+    printf "  ${C_DIM}完整防护 = 非共享CDN Target + max_time_difference + vnStat 独立监控 + 云厂商 50%%/70%%/90%% 流量告警。${C_RST}\n"
+}
+
+traffic_audit_menu() {
+    while true; do
+        clear
+        show_traffic_audit
+        echo
+        ui_row1 1 "安装 / 启用 vnStat 独立流量监控" "自动采集每日/每月网卡流量, 不依赖代理面板统计" "accent" 28
+        ui_row1 2 "更换 Reality 伪装域名 (安全测速)" "规避大型共享公共 CDN, 降低未认证回落被滥用风险" "" 28
+        ui_row1 3 "实时查看网卡连接速率 (iftop)"    "按需安装并运行 iftop -nNP (按 q 退出实时界面)" "" 28
+        ui_row1 4 "运行一键健康与安全诊断 (doctor)" "完整检查服务 / 暴露端口 / Reality Target / BBR / 时钟" "" 28
+        ui_row1 0 "返回主菜单" "" "muted"
+        ui_hr light
+        local c iface
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-4]: ")" c
+        echo
+        case $c in
+            1) install_vnstat; pause ;;
+            2) change_reality_sni; pause ;;
+            3)
+                if ! command -v iftop >/dev/null 2>&1; then
+                    if ask_yn "尚未安装 iftop, 是否立即安装以查看实时流量? [Y/n]" y; then
+                        pkg_install iftop || { red "安装 iftop 失败"; pause; continue; }
+                    else
+                        continue
+                    fi
+                fi
+                iface=$(get_primary_iface)
+                yellow "正在启动 iftop 实时网卡监控 (按 q 退出返回) ..."
+                if [ -n "$iface" ]; then
+                    iftop -nNP -i "$iface" || true
+                else
+                    iftop -nNP || true
+                fi
+                ;;
+            4) run_doctor; pause ;;
+            0) return 0 ;;
+            *) red "无效选择"; sleep 1 ;;
+        esac
+    done
 }
 
 restart_all_services() {
@@ -6247,7 +6591,7 @@ view_logs() {
                     local lines; lines=$(wc -l <"$VULN_LOG")
                     [ "$lines" -gt 100 ] && yellow "(共 $lines 行, 仅显示前 100 行, 完整文件: $VULN_LOG)"
                 else
-                    yellow "暂无扫描报告, 请先执行主菜单第 8 项"
+                    yellow "暂无扫描报告, 请先执行主菜单第 10 项"
                 fi
                 pause
                 ;;
@@ -6806,7 +7150,7 @@ show_status() {
         fi
     fi
 
-    ui_banner "Q-PLUS  ·  VPS 代理与安全运维面板" "快捷键: q / Q" "${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}"
+    ui_banner "Q-PLUS v${SCRIPT_VERSION}  ·  VPS 代理与安全运维面板" "快捷键: q / Q" "${C_DIM}快捷键: ${C_CYAN}q${C_DIM} / ${C_CYAN}Q${C_RST}"
     printf "  ${C_DIM}系统环境${C_RST}  %s ${C_DIM}(%s · %s · %s · 网络:%s)${C_RST}\n" "$OS_PRETTY" "$PKG_MGR" "$INIT_SYS" "$tz" "$(get_bbr_status)"
     printf "  ${C_DIM}资源状态${C_RST}  内存 %sM${C_DIM}(余%sM)${C_RST} %b  ${C_DIM}·${C_RST}  Swap %sM  ${C_DIM}·${C_RST}  磁盘余 %s\n" \
         "$mem_t" "$mem_a" "$(ui_bar "$mem_pct" 8)" "$sw_t" "$dsk"
@@ -6840,41 +7184,41 @@ main_menu() {
         ui_sec "代理节点" "sing-box · VLESS-Reality / Hysteria2 / TUIC"
         ui_row2 2  "安装 sing-box" ""                  3  "彻底卸载 sing-box (含日志)" "danger"
         ui_row2 4  "节点链接 / 本地订阅 / 二维码" ""   5  "重置凭据、密钥与端口" ""
-        ui_row2 27 "切换 Reality 伪装域名 (测速)" ""   28 "安全分流策略 (防 BT / 防 SSRF)" ""
+        ui_row2 6  "切换 Reality 伪装域名 (测速)" ""   7  "安全分流策略 (防 BT / 防 SSRF)" ""
 
         echo
         ui_sec "系统安全与网络优化" "${PKG_MGR} · BBR / UDP / 补丁"
-        ui_row2 6  "开启系统自动打补丁 (自动重启)" ""  7  "立即升级系统软件" ""
-        ui_row2 8  "扫描系统漏洞 / 安全更新" ""        9  "自动配置 Swap 交换空间 (≤2G)" ""
-        ui_row2 29 "开启 BBR + QUIC/UDP 缓冲区加速" ""
+        ui_row2 8  "开启系统自动打补丁 (自动重启)" ""  9  "立即升级系统软件" ""
+        ui_row2 10 "扫描系统漏洞 / 安全更新" ""        11 "自动配置 Swap 交换空间 (≤2G)" ""
+        ui_row2 12 "开启 BBR + QUIC/UDP 缓冲区加速" ""
 
         echo
         ui_sec "软件与脚本更新" "每日北京时间 07:30 (与补丁错峰)"
-        ui_row2 10 "开启/修改每日自动更新 (按组件)" "" 11 "关闭每日自动更新" ""
-        ui_row2 12 "立即更新 sing-box 内核" ""         13 "立即更新 AdGuardHome" ""
-        ui_row2 14 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
+        ui_row2 13 "开启/修改每日自动更新 (按组件)" "" 14 "关闭每日自动更新" ""
+        ui_row2 15 "立即更新 sing-box 内核" ""         16 "立即更新 AdGuardHome" ""
+        ui_row2 17 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
 
         echo
         ui_sec "去广告 DNS" "AdGuardHome · 并行 DoH / 乐观缓存"
-        ui_row2 15 "安装并接入 sing-box" ""            16 "订阅 / 校验规则 (切换模式)" ""
-        ui_row2 17 "卸载 AdGuardHome" "danger"
+        ui_row2 18 "安装并接入 sing-box" ""            19 "订阅 / 校验规则 (切换模式)" ""
+        ui_row2 20 "卸载 AdGuardHome" "danger"
 
         echo
         ui_sec "Telegram 代理" "Teleproxy Docker · Fake-TLS + 随机填充"
-        ui_row2 18 "部署 Teleproxy" ""                 19 "开启/管理 Teleproxy 自动更新" ""
-        ui_row2 20 "查看连接链接与二维码" ""           21 "立即更新 Teleproxy 镜像" ""
-        ui_row2 22 "卸载 Teleproxy" "danger"
+        ui_row2 21 "部署 Teleproxy" ""                 22 "开启/管理 Teleproxy 自动更新" ""
+        ui_row2 23 "查看连接链接与二维码" ""           24 "立即更新 Teleproxy 镜像" ""
+        ui_row2 25 "卸载 Teleproxy" "danger"
 
         echo
         ui_sec "诊断、多机汇总与退出"
-        ui_row2 23 "查看需开放的端口与协议" ""           24 "配置备份与恢复" ""
-        ui_row2 25 "删除备份与清理缓存" ""               26 "查看运行与更新日志" ""
+        ui_row2 26 "查看需开放的端口与协议" ""           27 "配置备份与恢复" ""
+        ui_row2 28 "删除备份与清理缓存" ""               29 "查看运行与更新日志" ""
         ui_row2 30 "一键健康与安全诊断 (doctor)" "accent" 31 "多 VPS 节点同步与 YAML 汇总" "accent"
-        ui_row2 0  "退出面板" "muted"
+        ui_row2 32 "网卡流量与 Reality 防偷跑审计" "accent" 0  "退出面板" "muted"
 
         ui_hr light
-        printf " ${C_DIM}快捷命令: q auto │ q hub-auto │ q join │ q doctor │ q hub │ q push │ q sub${C_RST}\n"
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-31]: ")" choice || exit 0
+        printf " ${C_DIM}快捷命令: q auto │ q hub-auto │ q doctor │ q traffic │ q sni │ q hub │ q version${C_RST}\n"
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-32]: ")" choice || exit 0
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
@@ -6882,32 +7226,33 @@ main_menu() {
             3)  uninstall_singbox; pause ;;
             4)  export_subscription; pause ;;
             5)  reset_credentials; pause ;;
-            6)  enable_os_autoupdate; pause ;;
-            7)  upgrade_now; pause ;;
-            8)  scan_vuln; pause ;;
-            9)  setup_swap; pause ;;
-            10) enable_sw_autoupdate; pause ;;
-            11) disable_sw_autoupdate; pause ;;
-            12) update_singbox_now; pause ;;
-            13) update_agh_now; pause ;;
-            14) update_self; pause ;;
-            15) setup_agh; pause ;;
-            16) agh_rules_menu; pause ;;
-            17) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
-            18) install_teleproxy; pause ;;
-            19) manage_teleproxy_autoupdate; pause ;;
-            20) show_teleproxy_link; pause ;;
-            21) update_teleproxy_now; pause ;;
-            22) uninstall_teleproxy; pause ;;
-            23) show_required_ports; pause ;;
-            24) backup_menu; pause ;;
-            25) cleanup_menu; pause ;;
-            26) view_logs ;;
-            27) change_reality_sni; pause ;;
-            28) manage_route_rules; pause ;;
-            29) optimize_network; pause ;;
+            6)  change_reality_sni; pause ;;
+            7)  manage_route_rules; pause ;;
+            8)  enable_os_autoupdate; pause ;;
+            9)  upgrade_now; pause ;;
+            10) scan_vuln; pause ;;
+            11) setup_swap; pause ;;
+            12) optimize_network; pause ;;
+            13) enable_sw_autoupdate; pause ;;
+            14) disable_sw_autoupdate; pause ;;
+            15) update_singbox_now; pause ;;
+            16) update_agh_now; pause ;;
+            17) update_self; pause ;;
+            18) setup_agh; pause ;;
+            19) agh_rules_menu; pause ;;
+            20) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
+            21) install_teleproxy; pause ;;
+            22) manage_teleproxy_autoupdate; pause ;;
+            23) show_teleproxy_link; pause ;;
+            24) update_teleproxy_now; pause ;;
+            25) uninstall_teleproxy; pause ;;
+            26) show_required_ports; pause ;;
+            27) backup_menu; pause ;;
+            28) cleanup_menu; pause ;;
+            29) view_logs ;;
             30) run_doctor; pause ;;
             31) hub_sync_menu ;;
+            32) traffic_audit_menu ;;
             0)  exit 0 ;;
             *)  red "无效选择"; sleep 1 ;;
         esac
@@ -6959,16 +7304,21 @@ setup_shortcut() {
 }
 
 print_cli_usage() {
-    echo "用法: q [menu|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"
+    echo "Q-PLUS v${SCRIPT_VERSION}"
+    echo "用法: q [menu|version|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|traffic|sni|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"
 }
 
-# 参数预检: --help 或非法子命令直接返回, 不触发 sudo 提权 / 快捷命令覆盖 / 定时器迁移
+# 参数预检: --help / --version 或非法子命令直接返回, 不触发 sudo 提权 / 快捷命令覆盖 / 定时器迁移
 case "${1:-menu}" in
     -h|--help|help)
         print_cli_usage
         exit 0
         ;;
-    menu|""|auto|hub-auto|join|agh-lock|refresh-helpers|status|doctor|restart|ports|bbr|sub|push|sync|hub|update|backup|clean|links)
+    -v|--version|version)
+        echo "Q-PLUS v${SCRIPT_VERSION}"
+        exit 0
+        ;;
+    menu|""|auto|hub-auto|join|agh-lock|refresh-helpers|status|doctor|traffic|sni|restart|ports|bbr|sub|push|sync|hub|update|backup|clean|links)
         ;;
     *)
         print_cli_usage >&2
@@ -6995,6 +7345,8 @@ case "${1:-menu}" in
     refresh-helpers) ensure_helpers ;;
     status)   show_status ;;
     doctor)   run_doctor ;;
+    traffic)  show_traffic_audit ;;
+    sni)      change_reality_sni ;;
     restart)  restart_all_services ;;
     ports)    show_required_ports ;;
     bbr)      optimize_network ;;
