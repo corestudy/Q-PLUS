@@ -1,4 +1,4 @@
-# Q-PLUS (`v1.0.3`)
+# Q-PLUS (`v1.0.4`)
 
 > 跨发行版 Linux VPS 一键代理、多机节点 YAML 自动汇总与安全运维管理脚本（`sing-box` / `AdGuardHome` / `Teleproxy` / `Multi-VPS Hub`）
 

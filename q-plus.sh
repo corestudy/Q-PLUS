@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.3 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.4 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.3"
+SCRIPT_VERSION="1.0.4"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,11 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.4 (2026-12-11) ===
+- 彻底修复修改 Reality SNI / 刷新订阅 / 重置凭据时因 state.env 缓存旧 REALITY_PBK 导致公私钥不匹配、Reality 全部报 processed invalid connection 的严重 Bug
+- 新增 derive_reality_pbk(): 每次生成节点链接与 clash-meta.yaml 时直接从 inbounds.json 的 X25519 private_key 数学推导真实 public_key 并自动校准 state.env，永久杜绝公私钥漂移
+- q doctor 新增 Reality 公私钥一致性校验: 自动核对 inbounds.json 私钥与 clash-meta.yaml 公钥是否严格匹配
+
 === v1.0.3 (2026-12-11) ===
 - 修复 Clash Verge Rev / Mihomo 中「⚖️ 负载均衡」策略组测速显示 Error 的问题: 关闭负载均衡组 lazy 懒加载 (lazy: false) 并配置 max-failed-times: 2 与 timeout: 3000，主动健康检查并自动剔除超时死节点
 - 修复汇总中心 (q-plus-hub.py) 开启本机收录时 nodes/<本机>.yaml 旧副本覆盖本机最新 clash-meta.yaml 导致换 SNI/改凭据后 Reality 节点不同步的 Bug
@@ -1789,6 +1794,29 @@ EOF
     fi
 }
 
+# 根据 inbounds.json 中的 X25519 Base64URL private_key 数学推导对应的 public_key (杜绝 state.env 缓存漂移)
+derive_reality_pbk() { # derive_reality_pbk PRIVATE_KEY_B64URL -> 输出 PUBLIC_KEY_B64URL
+    local priv=$1 pad b64 pub=""
+    [ -n "$priv" ] || return 1
+    command -v openssl >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || return 1
+    b64=$(printf '%s' "$priv" | tr '_-' '/+')
+    pad=$(( (4 - ${#b64} % 4) % 4 ))
+    while [ "$pad" -gt 0 ]; do b64+="="; pad=$((pad - 1)); done
+    # X25519 PKCS#8 DER 固定 16 字节前缀 (302e020100300506032b656e04220420) + 32 字节原始私钥
+    pub=$(
+        {
+            printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'
+            printf '%s' "$b64" | base64 -d 2>/dev/null
+        } | openssl pkey -inform DER -pubout -outform DER 2>/dev/null \
+          | tail -c 32 | base64 2>/dev/null | tr -d '\r\n=' | tr '/+' '_-'
+    )
+    if [[ $pub =~ ^[A-Za-z0-9_-]{42,44}$ ]]; then
+        printf '%s\n' "$pub"
+        return 0
+    fi
+    return 1
+}
+
 # 根据当前 inbounds.json 生成节点链接 (url.txt)、Base64 订阅 (sub.b64) 与 Mihomo/Clash YAML (clash-meta.yaml)
 build_node_artifacts() { # build_node_artifacts [--no-push]
     local opt=${1:-}
@@ -1796,7 +1824,7 @@ build_node_artifacts() { # build_node_artifacts [--no-push]
     [ -f "$f" ] || return 1
     command -v jq >/dev/null 2>&1 || { red "缺少 jq, 无法解析 $f" >&2; return 1; }
     load_state
-    local ip ip_bare name fp fp_raw pbk
+    local ip ip_bare name fp fp_raw pbk v_priv derived_pbk
     local v_uuid v_port v_sni v_sid h_pass h_port t_uuid t_pass t_port
     ip=$(get_ip)
     if [ -z "$ip" ]; then ip='<服务器IP>'; fi
@@ -1814,6 +1842,7 @@ build_node_artifacts() { # build_node_artifacts [--no-push]
     v_port=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .listen_port // empty' "$f")
     v_sni=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.server_name // empty' "$f")
     v_sid=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.short_id[0] // empty' "$f")
+    v_priv=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.private_key // empty' "$f")
     h_pass=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .users[0].password // empty' "$f")
     h_port=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .listen_port // empty' "$f")
     t_uuid=$(jq -r '.inbounds[] | select(.tag=="tuic") | .users[0].uuid // empty' "$f")
@@ -1826,13 +1855,25 @@ build_node_artifacts() { # build_node_artifacts [--no-push]
         return 1
     fi
 
-    pbk=${REALITY_PBK:-}
-    if [ -z "$pbk" ] && [ -f "$URL_FILE" ]; then
-        pbk=$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)
-        if [[ $pbk =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
+    # 始终优先从 inbounds.json 的 private_key 直接推导真实 public_key, 自动修复旧缓存漂移
+    pbk=""
+    if [ -n "$v_priv" ] && derived_pbk=$(derive_reality_pbk "$v_priv"); then
+        pbk=$derived_pbk
+        if [ "${REALITY_PBK:-}" != "$pbk" ]; then
+            if [ -n "${REALITY_PBK:-}" ]; then
+                yellow "检测到 state.env 中的 REALITY_PBK 与 inbounds.json 私钥不一致, 已自动重新推导校准!" >&2
+            fi
             set_state REALITY_PBK "$pbk"
-        else
-            pbk=""
+        fi
+    else
+        pbk=${REALITY_PBK:-}
+        if [ -z "$pbk" ] && [ -f "$URL_FILE" ]; then
+            pbk=$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)
+            if [[ $pbk =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
+                set_state REALITY_PBK "$pbk"
+            else
+                pbk=""
+            fi
         fi
     fi
     fp_raw=$(openssl x509 -noout -fingerprint -sha256 -in "$WORK_DIR/cert.pem" 2>/dev/null | cut -d= -f2)
@@ -6563,6 +6604,18 @@ run_doctor() {
             else
                 doc_warn "Reality 未启用 max_time_difference 防重放校验 (运行菜单 6 切换域名或重新生成配置即可补齐)"
             fi
+            local doc_priv doc_pub_real doc_pub_yml
+            doc_priv=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.private_key // empty' "$CONF_DIR/inbounds.json")
+            if [ -n "$doc_priv" ] && doc_pub_real=$(derive_reality_pbk "$doc_priv"); then
+                if [ -f "$CLASH_FILE" ]; then
+                    doc_pub_yml=$(awk '/public-key:/{gsub(/["'\''[:space:]]/,"",$2); print $2; exit}' "$CLASH_FILE")
+                    if [ "$doc_pub_real" = "$doc_pub_yml" ]; then
+                        doc_ok "Reality 公私钥校验一致 (inbounds.json 私钥与 clash-meta.yaml 公钥严格匹配)"
+                    else
+                        doc_fail "Reality 公私钥不匹配! clash-meta.yaml 中的公钥已过时, 请运行 sudo q push 或 sudo q sub 自动校准修复"
+                    fi
+                fi
+            fi
         fi
     fi
 
@@ -7420,7 +7473,8 @@ reset_credentials() {
         [ -n "$private_key" ] && [ -n "$public_key" ] || { red "生成 Reality 密钥失败"; return 1; }
     else
         private_key=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.private_key // empty' "$f")
-        public_key=${REALITY_PBK:-$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)}
+        public_key=$(derive_reality_pbk "$private_key" 2>/dev/null || true)
+        [ -n "$public_key" ] || public_key=${REALITY_PBK:-$(grep -o 'pbk=[^&]*' "$URL_FILE" 2>/dev/null | head -n 1 | cut -d= -f2)}
         [ -n "$private_key" ] && [ -n "$public_key" ] || { red "未能读取现有 Reality 密钥对, 请选择轮换 Reality 公私钥对"; return 1; }
     fi
 
