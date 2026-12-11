@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.4 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.5 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.4"
+SCRIPT_VERSION="1.0.5"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,12 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.5 (2026-12-11) ===
+- 将原「重置凭据、密钥与端口」拆分为两个独立按钮: 菜单 5「重置凭据与密钥 (保留端口)」与菜单 6「修改 / 重置代理端口」
+- 重置凭据与密钥时严格保留现有监听端口，避免触发 GCP / AWS / Oracle 云安全组重新放行
+- 新增「修改 / 重置代理端口」(菜单 6 / q ports reset): 支持手动指定/还原原端口，也支持随机重新生成空闲端口，修改后自动校验重启并同步汇总中心
+- 主菜单序号顺延整理为 1-33 并同步全仓库提示文案与文档
+
 === v1.0.4 (2026-12-11) ===
 - 彻底修复修改 Reality SNI / 刷新订阅 / 重置凭据时因 state.env 缓存旧 REALITY_PBK 导致公私钥不匹配、Reality 全部报 processed invalid connection 的严重 Bug
 - 新增 derive_reality_pbk(): 每次生成节点链接与 clash-meta.yaml 时直接从 inbounds.json 的 X25519 private_key 数学推导真实 public_key 并自动校准 state.env，永久杜绝公私钥漂移
@@ -1315,10 +1321,10 @@ case "${1:-all}" in
         scan_vuln || true
         ;;
     all)
-        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script || rc=$?; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 17 可手动更新)"; fi
-        if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update || rc=$?; else log "sing-box 已设为仅手动更新, 跳过 (菜单 15 可手动更新)"; fi
-        if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh || rc=$?; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 16 可手动更新)"; fi
-        if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy || rc=$?; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 24 可手动更新)"; fi
+        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script || rc=$?; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 18 可手动更新)"; fi
+        if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update || rc=$?; else log "sing-box 已设为仅手动更新, 跳过 (菜单 16 可手动更新)"; fi
+        if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh || rc=$?; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 17 可手动更新)"; fi
+        if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy || rc=$?; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 25 可手动更新)"; fi
         if [ -f "$WORK_DIR/sync.env" ] && [ -x /usr/local/bin/q-plus.sh ]; then
             /usr/local/bin/q-plus.sh push >/dev/null 2>&1 && log "已检查并同步节点 YAML 至汇总中心" || log "同步节点 YAML 至汇总中心失败 (下次重试)"
         fi
@@ -2651,10 +2657,10 @@ EOF
         pacman)
             yellow "Arch Linux 为滚动发行版, 官方不建议无人值守自动全量升级 (pacman -Syu)。"
             if [ "$mode" = auto ]; then
-                yellow "自动部署模式默认跳过 Arch 无人值守 pacman -Syu (如需开启请手动进入菜单 8 确认)。"
+                yellow "自动部署模式默认跳过 Arch 无人值守 pacman -Syu (如需开启请手动进入菜单 9 确认)。"
                 return 0
             fi
-            yellow "建议定期手动执行菜单第 9 项升级, 或确认要开启每周自动升级。"
+            yellow "建议定期手动执行菜单第 10 项升级, 或确认要开启每周自动升级。"
             ask_yn "仍要开启每周日 07:00 (北京时间) 自动执行 pacman -Syu (内核更新后自动重启)? [y/N]" n || return 0
             if [ "$INIT_SYS" = systemd ]; then
                 cat >/etc/systemd/system/sb-os-upgrade.service <<EOF
@@ -2774,7 +2780,7 @@ scan_vuln() {
     ensure_helpers
     bash "$LIB_DIR/autoupdate.sh" scan
     echo
-    yellow "修复方法: 执行主菜单第 9 项『立即升级系统软件』, 随后重新扫描。"
+    yellow "修复方法: 执行主菜单第 10 项『立即升级系统软件』, 随后重新扫描。"
 }
 
 # ============================================================================
@@ -3155,7 +3161,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
         systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
     echo "  说明: sing-box 与 Teleproxy 升级失败会自动回滚; 下载失败会自动重试并校验 SHA256。"
-    echo "  日志: $UPD_LOG (主菜单选 29 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 30 查看)"
 }
 
 disable_sw_autoupdate() {
@@ -3164,7 +3170,7 @@ disable_sw_autoupdate() {
     else
         cron_del autoupdate
     fi
-    yellow "已关闭每日软件与脚本自动更新定时任务 (不影响第 8 项的系统安全补丁自动安装)"
+    yellow "已关闭每日软件与脚本自动更新定时任务 (不影响第 9 项的系统安全补丁自动安装)"
 }
 
 update_singbox_now() {
@@ -3231,7 +3237,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-teleproxy-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
-    echo "  日志: $UPD_LOG (主菜单选 29 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 30 查看)"
 }
 
 disable_teleproxy_autoupdate() {
@@ -3607,7 +3613,7 @@ agh_choose_mode() {
 }
 
 agh_rules_menu() {
-    [ -f "$(agh_curlrc_path)" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome (菜单 18)"; return 1; }
+    [ -f "$(agh_curlrc_path)" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome (菜单 19)"; return 1; }
     agh_choose_mode
     agh_subscribe
 }
@@ -3858,7 +3864,7 @@ setup_agh() { # setup_agh [auto]
         agh_lock_local quiet || true
         if [ ! -f "$(agh_curlrc_path)" ]; then
             if [ "$mode" = auto ]; then
-                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 18 输入管理员账号密码"
+                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 19 输入管理员账号密码"
                 return 1
             fi
             read -rp "AdGuardHome 管理员用户名: " u
@@ -4020,7 +4026,7 @@ EOF
     fi
     echo
     echo "测试拦截 (被拦截的域名应返回空或 0.0.0.0): dig +short @127.0.0.1 -p $AGH_DNS_PORT doubleclick.net"
-    [ "${AGH_RULE_MODE:-full}" = full ] && yellow "提示: 标准模式两份规则合计约 34 万条, AdGuardHome 约占 90MB 内存; 小内存机器可用菜单 19 切换为轻量模式。"
+    [ "${AGH_RULE_MODE:-full}" = full ] && yellow "提示: 标准模式两份规则合计约 34 万条, AdGuardHome 约占 90MB 内存; 小内存机器可用菜单 20 切换为轻量模式。"
 }
 
 uninstall_agh() {
@@ -4102,7 +4108,7 @@ ensure_docker() {
 install_teleproxy() { # install_teleproxy [auto]
     local mode=${1:-interactive}
     if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
-        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 24)"
+        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 25)"
         return 0
     fi
 
@@ -5595,7 +5601,7 @@ EOF
 push_node_yaml() { # push_node_yaml [auto|manual]
     local mode=${1:-manual}
     if [ ! -f "$SYNC_ENV" ]; then
-        [ "$mode" = manual ] && yellow "尚未配置多节点同步目标, 请先通过菜单 31 或 q sync setup 绑定汇总中心 VPS"
+        [ "$mode" = manual ] && yellow "尚未配置多节点同步目标, 请先通过菜单 32 或 q sync setup 绑定汇总中心 VPS"
         return 1
     fi
     # 安全读取 sync.env, 绝不 source 执行
@@ -6108,7 +6114,7 @@ for item, st, ms, host, port in results:
 if dead:
     print("")
     print(f"  \033[1;33m⚠ 检测到 {len(dead)} 台节点 TCP 探活超时 ({', '.join(dead)}): 若为已下线/换 IP 残留的僵尸节点,\033[0m")
-    print("  \033[1;33m  请进入菜单 31 -> 3 移除失效节点 (或检查对应 VPS 安全组 TCP 端口是否放行)!\033[0m")
+    print("  \033[1;33m  请进入菜单 32 -> 3 移除失效节点 (或检查对应 VPS 安全组 TCP 端口是否放行)!\033[0m")
 PY_PROBE
 
     local hub_port sub_tok tls_cert tls_key scheme=http ip
@@ -6125,7 +6131,7 @@ PY_PROBE
 }
 
 hub_show_info() {
-    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 31 中选 1 初始化)"; return 1; }
+    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 32 中选 1 初始化)"; return 1; }
     local hub_port push_tok sub_tok rule_prof tls_cert tls_key scheme=http ip
     hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
     push_tok=$(env_get "$HUB_ENV" HUB_PUSH_TOKEN "")
@@ -6559,7 +6565,7 @@ run_doctor() {
                 if [ "$rl" = "0" ] && [ "$opt" = "true" ]; then
                     doc_ok "AdGuardHome DNS 已优化 (ratelimit=0, optimistic_cache=true, mode=$um)"
                 else
-                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 19 可自动应用调优)"
+                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 20 可自动应用调优)"
                 fi
             elif [ "$AGH_CODE" != 200 ]; then
                 doc_warn "AdGuardHome API /dns_info 查询失败 (HTTP $AGH_CODE, 请检查 $(agh_curlrc_path))"
@@ -6583,15 +6589,15 @@ run_doctor() {
             if ms=$(probe_reality_sni "$sni" "$doc_hdr_tmp"); then
                 doc_ok "Reality SNI ($sni) 支持 TLS 1.3 且连通正常 (延迟 ${ms}ms)"
             else
-                doc_fail "Reality SNI ($sni) TLS 1.3 探测失败, 建议通过菜单 6 或 q sni 切换伪装域名"
+                doc_fail "Reality SNI ($sni) TLS 1.3 探测失败, 建议通过菜单 7 或 q sni 切换伪装域名"
             fi
             if [ -n "$target" ] && [ "$target" != "$sni" ]; then
-                doc_warn "Reality server_name ($sni) 与 handshake.server ($target) 不一致, 建议通过菜单 6 统一"
+                doc_warn "Reality server_name ($sni) 与 handshake.server ($target) 不一致, 建议通过菜单 7 统一"
                 [ -n "$doc_hdr_tmp" ] && : >"$doc_hdr_tmp"
             fi
             local check_host=${target:-$sni}
             if cdn_risk=$(check_sni_cdn_risk "$check_host" "$doc_hdr_tmp"); then
-                doc_warn "安全风险: Reality Target ($check_host) 命中 ${cdn_risk}; 存在未认证回落流量被第三方偷跑风险, 请运行 sudo q sni 或菜单 6 更换非共享 CDN 域名"
+                doc_warn "安全风险: Reality Target ($check_host) 命中 ${cdn_risk}; 存在未认证回落流量被第三方偷跑风险, 请运行 sudo q sni 或菜单 7 更换非共享 CDN 域名"
             else
                 doc_ok "Reality Target ($check_host) 未命中大型共享公共 CDN (降低未认证回落被滥用风险)"
             fi
@@ -6602,7 +6608,7 @@ run_doctor() {
             if [ -n "$mtd" ]; then
                 doc_ok "Reality 防重放时间窗已启用 (max_time_difference=${mtd})"
             else
-                doc_warn "Reality 未启用 max_time_difference 防重放校验 (运行菜单 6 切换域名或重新生成配置即可补齐)"
+                doc_warn "Reality 未启用 max_time_difference 防重放校验 (运行菜单 7 切换域名或重新生成配置即可补齐)"
             fi
             local doc_priv doc_pub_real doc_pub_yml
             doc_priv=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.private_key // empty' "$CONF_DIR/inbounds.json")
@@ -6626,7 +6632,7 @@ run_doctor() {
     if [ "$cc" = bbr ] && [ "$rmem_mb" -ge 8 ]; then
         doc_ok "内核网络加速已生效: BBR (${qdisc}) | UDP rmem_max=${rmem_mb} MiB"
     else
-        doc_warn "内核网络尚未充分调优 (cc=${cc}, qdisc=${qdisc}, rmem_max=${rmem_mb} MiB; 运行菜单 12 或 q bbr 优化)"
+        doc_warn "内核网络尚未充分调优 (cc=${cc}, qdisc=${qdisc}, rmem_max=${rmem_mb} MiB; 运行菜单 13 或 q bbr 优化)"
     fi
 
     # 5. 系统时钟同步 (对 Reality / Fake-TLS 至关重要) 与资源状态
@@ -6645,7 +6651,7 @@ run_doctor() {
     local mem_mb sw_mb
     mem_mb=$(get_mem_mb); sw_mb=$(get_swap_mb)
     if [ "$mem_mb" -le 1024 ] && [ "$sw_mb" -eq 0 ]; then
-        doc_warn "小内存机器 (${mem_mb} MiB) 未开启 Swap, 建议运行菜单 11 防止 OOM"
+        doc_warn "小内存机器 (${mem_mb} MiB) 未开启 Swap, 建议运行菜单 12 防止 OOM"
     else
         doc_ok "内存 ${mem_mb} MiB / Swap ${sw_mb} MiB / 根分区剩余 $(get_disk_avail)"
     fi
@@ -6668,7 +6674,7 @@ run_doctor() {
     if command -v vnstat >/dev/null 2>&1; then
         doc_ok "已安装 vnStat 独立网卡流量监控 (运行 sudo q traffic 或 vnstat -d 查看日/月统计)"
     else
-        doc_warn "未安装 vnStat 独立网卡流量监控 (建议通过菜单 32 安装, 并开启 VPS 厂商 50%/70%/90% 流量告警)"
+        doc_warn "未安装 vnStat 独立网卡流量监控 (建议通过菜单 33 安装, 并开启 VPS 厂商 50%/70%/90% 流量告警)"
     fi
 
     if [ -f "$HUB_ENV" ]; then
@@ -6803,7 +6809,7 @@ show_traffic_audit() {
         if [ -n "$chk" ]; then
             if cdn_risk=$(check_sni_cdn_risk "$chk"); then
                 printf "  Target 风险: ${C_RED}[高风险]${C_RST} %s\n" "$cdn_risk"
-                yellow "  -> 请立即运行 sudo q sni (或菜单 6) 更换为非大型共享公共 CDN 域名!"
+                yellow "  -> 请立即运行 sudo q sni (或菜单 7) 更换为非大型共享公共 CDN 域名!"
             else
                 printf "  Target 风险: ${C_GREEN}[低风险]${C_RST} 未命中大型共享公共 CDN 特征\n"
             fi
@@ -6852,7 +6858,7 @@ show_traffic_audit() {
             printf '%s\n' "$vn_m" | sed 's/^/  /'
         fi
     else
-        yellow "  未安装 vnStat (可在菜单 32 中一键安装, 实现独立于代理软件的日/月网卡流量监控)"
+        yellow "  未安装 vnStat (可在菜单 33 中一键安装, 实现独立于代理软件的日/月网卡流量监控)"
     fi
 
     echo
@@ -7037,7 +7043,7 @@ view_logs() {
                     local lines; lines=$(wc -l <"$VULN_LOG")
                     [ "$lines" -gt 100 ] && yellow "(共 $lines 行, 仅显示前 100 行, 完整文件: $VULN_LOG)"
                 else
-                    yellow "暂无扫描报告, 请先执行主菜单第 10 项"
+                    yellow "暂无扫描报告, 请先执行主菜单第 11 项"
                 fi
                 pause
                 ;;
@@ -7440,23 +7446,15 @@ close_ports() { # 参数: 端口/协议 ...
 }
 
 reset_credentials() {
-    local f=$CONF_DIR/inbounds.json uuid hy2_pass tuic_pass short_id vp hp tp ov oh ot keys private_key public_key rotate_keys=0 tmp
+    local f=$CONF_DIR/inbounds.json uuid hy2_pass tuic_pass short_id keys private_key public_key rotate_keys=0 tmp
     [ -x "$SB_BIN" ] && [ -f "$f" ] || { red "请先安装 sing-box"; return 1; }
     command -v jq >/dev/null 2>&1 || { red "缺少 jq, 无法修改配置"; return 1; }
     load_state
-    ask_yn "将重新生成 UUID、独立密码、short_id 与三个端口, 旧节点链接立即失效。继续? [y/N]" n || return 0
+    ask_yn "将重新生成 UUID、独立密码与 short_id (保留现有监听端口不变, 无需修改云安全组), 旧节点链接立即失效。继续? [y/N]" n || return 0
     if ask_yn "是否同时轮换 Reality 公私钥对 (推荐, 更彻底)? [Y/n]" y; then
         rotate_keys=1
     fi
 
-    ov=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .listen_port // empty' "$f")
-    oh=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .listen_port // empty' "$f")
-    ot=$(jq -r '.inbounds[] | select(.tag=="tuic") | .listen_port // empty' "$f")
-    # 预填旧端口与其他已配置服务端口, 避免复用旧端口或与已停服端口冲突
-    USED_PORTS=" ${ov:-} ${oh:-} ${ot:-} ${AGH_WEB_PORT:-} ${AGH_DNS_PORT:-} "
-    [ -f "$TP_ENV" ] && USED_PORTS+=" $(env_get "$TP_ENV" TP_PORT "") $(env_get "$TP_ENV" TP_STATS_PORT "") "
-    [ -f "$HUB_ENV" ] && USED_PORTS+=" $(env_get "$HUB_ENV" HUB_PORT "") "
-    pick_port vp tcp; pick_port hp udp; pick_port tp udp
     uuid=$("$SB_BIN" generate uuid)
     hy2_pass=$(rand_alnum 24)
     tuic_pass=$(rand_alnum 24)
@@ -7480,11 +7478,10 @@ reset_credentials() {
 
     (umask 077; cp -p "$f" "$f.bak") || { red "备份 $f 失败"; return 1; }
     tmp=$(mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
-    if ! jq --arg u "$uuid" --arg hp2 "$hy2_pass" --arg tp2 "$tuic_pass" --arg sid "$short_id" --arg pk "$private_key" \
-        --argjson v "$vp" --argjson h "$hp" --argjson t "$tp" '
-        (.inbounds[] | select(.tag=="vless-reality")) |= (.listen_port = $v | .users[0].uuid = $u | .tls.reality.private_key = $pk | .tls.reality.short_id = [$sid]) |
-        (.inbounds[] | select(.tag=="hysteria2"))     |= (.listen_port = $h | .users[0].password = $hp2) |
-        (.inbounds[] | select(.tag=="tuic"))          |= (.listen_port = $t | .users[0].uuid = $u | .users[0].password = $tp2)
+    if ! jq --arg u "$uuid" --arg hp2 "$hy2_pass" --arg tp2 "$tuic_pass" --arg sid "$short_id" --arg pk "$private_key" '
+        (.inbounds[] | select(.tag=="vless-reality")) |= (.users[0].uuid = $u | .tls.reality.private_key = $pk | .tls.reality.short_id = [$sid]) |
+        (.inbounds[] | select(.tag=="hysteria2"))     |= (.users[0].password = $hp2) |
+        (.inbounds[] | select(.tag=="tuic"))          |= (.users[0].uuid = $u | .users[0].password = $tp2)
         ' "$f" >"$tmp"; then
         rm -f "$tmp" "$f.bak"; red "修改配置失败, 已保持原配置"; return 1
     fi
@@ -7493,31 +7490,130 @@ reset_credentials() {
     if ! "$SB_BIN" check -C "$CONF_DIR"; then
         mv -f "$f.bak" "$f"; chmod 600 "$f"; red "配置校验失败, 已还原"; return 1
     fi
-    # 先放行新端口再重启, 避免短暂断联或重启后被防火墙拦截
-    open_ports "$vp/tcp" "$hp/udp" "$tp/udp"
     svc_restart sing-box; sleep 2
     if ! svc_is_active sing-box; then
         mv -f "$f.bak" "$f"; chmod 600 "$f"; svc_restart sing-box >/dev/null 2>&1 || true
-        close_ports "$vp/tcp" "$hp/udp" "$tp/udp"
         red "新配置启动失败, 已回滚到原配置"; return 1
     fi
     rm -f "$f.bak"
 
     set_state REALITY_PBK "$public_key"
-    local to_close=()
-    [ -n "$ov" ] && [ "$ov" != "$vp" ] && to_close+=("$ov/tcp")
-    [ -n "$oh" ] && [ "$oh" != "$hp" ] && to_close+=("$oh/udp")
-    [ -n "$ot" ] && [ "$ot" != "$tp" ] && to_close+=("$ot/udp")
-    [ "${#to_close[@]}" -gt 0 ] && close_ports "${to_close[@]}"
-
     CACHED_IP=""
     if build_node_artifacts; then
-        green "已重置所有节点凭据与端口, 新节点链接与订阅已更新 ($URL_FILE):"
+        green "已重置所有节点凭据与密钥 (监听端口保持不变), 新节点链接与订阅已更新 ($URL_FILE):"
         echo
         cat "$URL_FILE"
         echo
     else
-        yellow "凭据与端口已生效, 但刷新节点链接或推送失败, 请稍后执行 sudo q push"
+        yellow "凭据与密钥已生效, 但刷新节点链接或推送失败, 请稍后执行 sudo q push"
+    fi
+}
+
+reset_ports() {
+    local f=$CONF_DIR/inbounds.json ov oh ot vp hp tp mode_c inp tmp
+    [ -x "$SB_BIN" ] && [ -f "$f" ] || { red "请先安装 sing-box"; return 1; }
+    command -v jq >/dev/null 2>&1 || { red "缺少 jq, 无法修改配置"; return 1; }
+    load_state
+
+    ov=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .listen_port // empty' "$f")
+    oh=$(jq -r '.inbounds[] | select(.tag=="hysteria2") | .listen_port // empty' "$f")
+    ot=$(jq -r '.inbounds[] | select(.tag=="tuic") | .listen_port // empty' "$f")
+    if ! [[ $ov =~ ^[0-9]+$ ]] || ! [[ $oh =~ ^[0-9]+$ ]] || ! [[ $ot =~ ^[0-9]+$ ]]; then
+        red "未能读取当前 sing-box 端口配置 ($f)"; return 1
+    fi
+
+    ui_banner "修改 / 重置 sing-box 代理端口" "保留现有 UUID、密码与 Reality 密钥不变"
+    printf "  当前端口: VLESS-Reality ${C_CYAN}%s/tcp${C_RST}  │  Hysteria2 ${C_CYAN}%s/udp${C_RST}  │  TUIC ${C_CYAN}%s/udp${C_RST}\n" "$ov" "$oh" "$ot"
+    ui_hr light
+    ui_row1 1 "自定义 / 还原指定端口" "手动输入目标端口 (直接回车保持当前端口, 可用于还原原端口)" "accent" 24
+    ui_row1 2 "随机重置三个空闲端口"  "自动避开已占用端口生成新端口 (修改后需在云安全组放行新端口)" "" 24
+    ui_row1 0 "返回主菜单" "" "muted"
+    ui_hr light
+    read -rp "$(printf " ${C_CYAN}▸${C_RST} 请选择 [0-2]: ")" mode_c || return 0
+    echo
+
+    case $mode_c in
+        1)
+            read -rp "  VLESS-Reality TCP 端口 [${ov}]: " inp
+            vp=${inp:-$ov}
+            read -rp "  Hysteria2     UDP 端口 [${oh}]: " inp
+            hp=${inp:-$oh}
+            read -rp "  TUIC v5       UDP 端口 [${ot}]: " inp
+            tp=${inp:-$ot}
+            for p_chk in "$vp" "$hp" "$tp"; do
+                if ! [[ $p_chk =~ ^[0-9]+$ ]] || [ "$p_chk" -lt 1 ] || [ "$p_chk" -gt 65535 ]; then
+                    red "无效端口: $p_chk (范围 1-65535)"; return 1
+                fi
+            done
+            if [ "$hp" = "$tp" ]; then
+                red "Hysteria2 与 TUIC 均为 UDP 协议, 不能使用相同端口 ($hp)"; return 1
+            fi
+            if [ "$vp" != "$ov" ] && port_in_use "$vp" tcp; then
+                red "TCP 端口 $vp 已被其他服务占用, 请更换"; return 1
+            fi
+            if [ "$hp" != "$oh" ] && [ "$hp" != "$ot" ] && port_in_use "$hp" udp; then
+                red "UDP 端口 $hp 已被其他服务占用, 请更换"; return 1
+            fi
+            if [ "$tp" != "$ot" ] && [ "$tp" != "$oh" ] && port_in_use "$tp" udp; then
+                red "UDP 端口 $tp 已被其他服务占用, 请更换"; return 1
+            fi
+            if [ "$vp" = "$ov" ] && [ "$hp" = "$oh" ] && [ "$tp" = "$ot" ]; then
+                yellow "端口未变化, 已取消操作"; return 0
+            fi
+            ;;
+        2)
+            ask_yn "将随机生成三个新端口 (保留 UUID 与密钥不变; 云服务器需在控制台放行新端口)。继续? [y/N]" n || return 0
+            USED_PORTS=" ${ov:-} ${oh:-} ${ot:-} ${AGH_WEB_PORT:-} ${AGH_DNS_PORT:-} "
+            [ -f "$TP_ENV" ] && USED_PORTS+=" $(env_get "$TP_ENV" TP_PORT "") $(env_get "$TP_ENV" TP_STATS_PORT "") "
+            [ -f "$HUB_ENV" ] && USED_PORTS+=" $(env_get "$HUB_ENV" HUB_PORT "") "
+            pick_port vp tcp; pick_port hp udp; pick_port tp udp
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+
+    (umask 077; cp -p "$f" "$f.bak") || { red "备份 $f 失败"; return 1; }
+    tmp=$(mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
+    if ! jq --argjson v "$vp" --argjson h "$hp" --argjson t "$tp" '
+        (.inbounds[] | select(.tag=="vless-reality")) |= (.listen_port = $v) |
+        (.inbounds[] | select(.tag=="hysteria2"))     |= (.listen_port = $h) |
+        (.inbounds[] | select(.tag=="tuic"))          |= (.listen_port = $t)
+        ' "$f" >"$tmp"; then
+        rm -f "$tmp" "$f.bak"; red "修改端口配置失败, 已保持原配置"; return 1
+    fi
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$f" || { rm -f "$tmp" "$f.bak"; red "写入配置失败"; return 1; }
+    if ! "$SB_BIN" check -C "$CONF_DIR"; then
+        mv -f "$f.bak" "$f"; chmod 600 "$f"; red "配置校验失败, 已还原"; return 1
+    fi
+
+    open_ports "$vp/tcp" "$hp/udp" "$tp/udp"
+    svc_restart sing-box; sleep 2
+    if ! svc_is_active sing-box; then
+        mv -f "$f.bak" "$f"; chmod 600 "$f"; svc_restart sing-box >/dev/null 2>&1 || true
+        [ "$vp" != "$ov" ] && close_ports "$vp/tcp"
+        [ "$hp" != "$oh" ] && [ "$hp" != "$ot" ] && close_ports "$hp/udp"
+        [ "$tp" != "$ot" ] && [ "$tp" != "$oh" ] && close_ports "$tp/udp"
+        red "新端口启动失败, 已回滚到原端口"; return 1
+    fi
+    rm -f "$f.bak"
+
+    local to_close=()
+    [ "$ov" != "$vp" ] && to_close+=("$ov/tcp")
+    [ "$oh" != "$hp" ] && [ "$oh" != "$tp" ] && to_close+=("$oh/udp")
+    [ "$ot" != "$tp" ] && [ "$ot" != "$hp" ] && to_close+=("$ot/udp")
+    [ "${#to_close[@]}" -gt 0 ] && close_ports "${to_close[@]}"
+
+    CACHED_IP=""
+    if build_node_artifacts; then
+        green "代理端口已更新: Reality ${vp}/tcp | Hysteria2 ${hp}/udp | TUIC ${tp}/udp (凭据与密钥未变)"
+        yellow "提醒: 若服务器带外层云安全组 (GCP / AWS / Oracle / 阿里云), 请确认已放行 tcp/${vp}、udp/${hp}、udp/${tp}!"
+        echo
+        cat "$URL_FILE"
+        echo
+    else
+        yellow "端口已生效, 但刷新节点链接或推送失败, 请稍后执行 sudo q push"
     fi
 }
 
@@ -7644,42 +7740,43 @@ main_menu() {
         echo
         ui_sec "代理节点" "sing-box · VLESS-Reality / Hysteria2 / TUIC"
         ui_row2 2  "安装 sing-box" ""                  3  "彻底卸载 sing-box (含日志)" "danger"
-        ui_row2 4  "节点链接 / 本地订阅 / 二维码" ""   5  "重置凭据、密钥与端口" ""
-        ui_row2 6  "切换 Reality 伪装域名 (测速)" ""   7  "安全分流策略 (防 BT / 防 SSRF)" ""
+        ui_row2 4  "节点链接 / 本地订阅 / 二维码" ""   5  "重置凭据与密钥 (保留端口)" ""
+        ui_row2 6  "修改 / 重置代理端口" ""            7  "切换 Reality 伪装域名 (测速)" ""
+        ui_row2 8  "安全分流策略 (防 BT / 防 SSRF)" ""
 
         echo
         ui_sec "系统安全与网络优化" "${PKG_MGR} · BBR / UDP / 补丁"
-        ui_row2 8  "开启系统自动打补丁 (自动重启)" ""  9  "立即升级系统软件" ""
-        ui_row2 10 "扫描系统漏洞 / 安全更新" ""        11 "自动配置 Swap 交换空间 (≤2G)" ""
-        ui_row2 12 "开启 BBR + QUIC/UDP 缓冲区加速" ""
+        ui_row2 9  "开启系统自动打补丁 (自动重启)" ""  10 "立即升级系统软件" ""
+        ui_row2 11 "扫描系统漏洞 / 安全更新" ""        12 "自动配置 Swap 交换空间 (≤2G)" ""
+        ui_row2 13 "开启 BBR + QUIC/UDP 缓冲区加速" ""
 
         echo
         ui_sec "软件与脚本更新" "每日北京时间 07:30 (与补丁错峰)"
-        ui_row2 13 "开启/修改每日自动更新 (按组件)" "" 14 "关闭每日自动更新" ""
-        ui_row2 15 "立即更新 sing-box 内核" ""         16 "立即更新 AdGuardHome" ""
-        ui_row2 17 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
+        ui_row2 14 "开启/修改每日自动更新 (按组件)" "" 15 "关闭每日自动更新" ""
+        ui_row2 16 "立即更新 sing-box 内核" ""         17 "立即更新 AdGuardHome" ""
+        ui_row2 18 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
 
         echo
         ui_sec "去广告 DNS" "AdGuardHome · 并行 DoH / 乐观缓存"
-        ui_row2 18 "安装并接入 sing-box" ""            19 "订阅 / 校验规则 (切换模式)" ""
-        ui_row2 20 "卸载 AdGuardHome" "danger"
+        ui_row2 19 "安装并接入 sing-box" ""            20 "订阅 / 校验规则 (切换模式)" ""
+        ui_row2 21 "卸载 AdGuardHome" "danger"
 
         echo
         ui_sec "Telegram 代理" "Teleproxy Docker · Fake-TLS + 随机填充"
-        ui_row2 21 "部署 Teleproxy" ""                 22 "开启/管理 Teleproxy 自动更新" ""
-        ui_row2 23 "查看连接链接与二维码" ""           24 "立即更新 Teleproxy 镜像" ""
-        ui_row2 25 "卸载 Teleproxy" "danger"
+        ui_row2 22 "部署 Teleproxy" ""                 23 "开启/管理 Teleproxy 自动更新" ""
+        ui_row2 24 "查看连接链接与二维码" ""           25 "立即更新 Teleproxy 镜像" ""
+        ui_row2 26 "卸载 Teleproxy" "danger"
 
         echo
         ui_sec "诊断、多机汇总与退出"
-        ui_row2 26 "查看需开放的端口与协议" ""           27 "配置备份与恢复" ""
-        ui_row2 28 "删除备份与清理缓存" ""               29 "查看运行与更新日志" ""
-        ui_row2 30 "一键健康与安全诊断 (doctor)" "accent" 31 "多 VPS 节点同步与 YAML 汇总" "accent"
-        ui_row2 32 "网卡流量与 Reality 防偷跑审计" "accent" 0  "退出面板" "muted"
+        ui_row2 27 "查看需开放的端口与协议" ""           28 "配置备份与恢复" ""
+        ui_row2 29 "删除备份与清理缓存" ""               30 "查看运行与更新日志" ""
+        ui_row2 31 "一键健康与安全诊断 (doctor)" "accent" 32 "多 VPS 节点同步与 YAML 汇总" "accent"
+        ui_row2 33 "网卡流量与 Reality 防偷跑审计" "accent" 0  "退出面板" "muted"
 
         ui_hr light
         printf " ${C_DIM}快捷命令: q auto │ q hub-auto │ q doctor │ q traffic │ q sni │ q hub │ q version${C_RST}\n"
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-32]: ")" choice || exit 0
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-33]: ")" choice || exit 0
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
@@ -7687,33 +7784,34 @@ main_menu() {
             3)  uninstall_singbox; pause ;;
             4)  export_subscription; pause ;;
             5)  reset_credentials; pause ;;
-            6)  change_reality_sni; pause ;;
-            7)  manage_route_rules; pause ;;
-            8)  enable_os_autoupdate; pause ;;
-            9)  upgrade_now; pause ;;
-            10) scan_vuln; pause ;;
-            11) setup_swap; pause ;;
-            12) optimize_network; pause ;;
-            13) enable_sw_autoupdate; pause ;;
-            14) disable_sw_autoupdate; pause ;;
-            15) update_singbox_now; pause ;;
-            16) update_agh_now; pause ;;
-            17) update_self; pause ;;
-            18) setup_agh; pause ;;
-            19) agh_rules_menu; pause ;;
-            20) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
-            21) install_teleproxy; pause ;;
-            22) manage_teleproxy_autoupdate; pause ;;
-            23) show_teleproxy_link; pause ;;
-            24) update_teleproxy_now; pause ;;
-            25) uninstall_teleproxy; pause ;;
-            26) show_required_ports; pause ;;
-            27) backup_menu; pause ;;
-            28) cleanup_menu; pause ;;
-            29) view_logs ;;
-            30) run_doctor; pause ;;
-            31) hub_sync_menu ;;
-            32) traffic_audit_menu ;;
+            6)  reset_ports; pause ;;
+            7)  change_reality_sni; pause ;;
+            8)  manage_route_rules; pause ;;
+            9)  enable_os_autoupdate; pause ;;
+            10) upgrade_now; pause ;;
+            11) scan_vuln; pause ;;
+            12) setup_swap; pause ;;
+            13) optimize_network; pause ;;
+            14) enable_sw_autoupdate; pause ;;
+            15) disable_sw_autoupdate; pause ;;
+            16) update_singbox_now; pause ;;
+            17) update_agh_now; pause ;;
+            18) update_self; pause ;;
+            19) setup_agh; pause ;;
+            20) agh_rules_menu; pause ;;
+            21) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
+            22) install_teleproxy; pause ;;
+            23) manage_teleproxy_autoupdate; pause ;;
+            24) show_teleproxy_link; pause ;;
+            25) update_teleproxy_now; pause ;;
+            26) uninstall_teleproxy; pause ;;
+            27) show_required_ports; pause ;;
+            28) backup_menu; pause ;;
+            29) cleanup_menu; pause ;;
+            30) view_logs ;;
+            31) run_doctor; pause ;;
+            32) hub_sync_menu ;;
+            33) traffic_audit_menu ;;
             0)  exit 0 ;;
             *)  red "无效选择"; sleep 1 ;;
         esac
@@ -7817,7 +7915,13 @@ case "${1:-menu}" in
     traffic)  show_traffic_audit ;;
     sni)      change_reality_sni ;;
     restart)  restart_all_services ;;
-    ports)    show_required_ports ;;
+    ports)
+        case "${2:-show}" in
+            show|"") show_required_ports ;;
+            reset)   reset_ports ;;
+            *)       echo "用法: q ports [show|reset]" >&2; exit 2 ;;
+        esac
+        ;;
     bbr)      optimize_network ;;
     sub)      export_subscription b64 ;;
     push)
