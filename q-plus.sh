@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.2 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.3 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.2"
+SCRIPT_VERSION="1.0.3"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,11 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.3 (2026-12-11) ===
+- 修复 Clash Verge Rev / Mihomo 中「⚖️ 负载均衡」策略组测速显示 Error 的问题: 关闭负载均衡组 lazy 懒加载 (lazy: false) 并配置 max-failed-times: 2 与 timeout: 3000，主动健康检查并自动剔除超时死节点
+- 修复汇总中心 (q-plus-hub.py) 开启本机收录时 nodes/<本机>.yaml 旧副本覆盖本机最新 clash-meta.yaml 导致换 SNI/改凭据后 Reality 节点不同步的 Bug
+- 汇总中心 (菜单 31 -> 4 / q hub update) 新增「一键汇总所有 YAML 并更新订阅」按钮: 自动刷新本机最新 YAML、热更新汇总引擎、聚合全部 nodes/*.yaml、逐台检测节点连通性并标出超时僵尸节点、重启订阅服务刷新 ETag
+
 === v1.0.2 (2026-12-11) ===
 - 新增脚本更新变更展示: 每次手动更新 (菜单 17) 或自动更新 (q update / 每日定时) 自动展示新旧版本之间的更新日志、GitHub 提交记录与代码行数变更摘要
 - 手动更新完成后自动停留展示本次修改内容，支持输入 d 查看新旧脚本完整代码差异 (diff -u)，不再 1 秒清屏跳过
@@ -1993,7 +1998,9 @@ proxy-groups:
     type: url-test
     url: "https://www.gstatic.com/generate_204"
     interval: 300
+    timeout: 3000
     tolerance: 50
+    max-failed-times: 2
     lazy: true
     proxies:
       - "${name}-reality"
@@ -2004,6 +2011,8 @@ proxy-groups:
     type: fallback
     url: "https://www.gstatic.com/generate_204"
     interval: 300
+    timeout: 3000
+    max-failed-times: 2
     lazy: true
     proxies:
       - "${name}-reality"
@@ -2015,7 +2024,9 @@ proxy-groups:
     strategy: consistent-hashing
     url: "https://www.gstatic.com/generate_204"
     interval: 300
-    lazy: true
+    timeout: 3000
+    max-failed-times: 2
+    lazy: false
     proxies:
       - "${name}-reality"
       - "${name}-hy2"
@@ -4933,20 +4944,23 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
             return merge_all(cfg, _locked=True)
     NODES_DIR.mkdir(parents=True, exist_ok=True)
     sources = []
-    node_files = sorted(NODES_DIR.glob("*.yaml"))
-    seen_stems = set()
-    for nf in node_files:
-        seen_stems.add(nf.stem)
-        sources.append((nf.stem, nf))
-
-    if cfg.get("HUB_INCLUDE_LOCAL", "1") == "1" and LOCAL_CLASH_FILE.is_file():
+    local_stem = None
+    include_local = cfg.get("HUB_INCLUDE_LOCAL", "1") == "1" and LOCAL_CLASH_FILE.is_file()
+    if include_local:
         local_stem = os.uname().nodename if hasattr(os, "uname") else "local"
         if LOCAL_SYNC_ENV.is_file():
             sync_cfg = load_env(LOCAL_SYNC_ENV)
             if sync_cfg.get("NODE_NAME"):
                 local_stem = sync_cfg["NODE_NAME"]
-        if local_stem not in seen_stems:
-            sources.append((local_stem, LOCAL_CLASH_FILE))
+
+    # 本机收录开启时, 始终优先采用本机最新 clash-meta.yaml, 避免 nodes/<local_stem>.yaml 旧副本覆盖最新 SNI/凭据
+    node_files = sorted(NODES_DIR.glob("*.yaml"))
+    if include_local:
+        sources.append((local_stem, LOCAL_CLASH_FILE))
+    for nf in node_files:
+        if include_local and nf.stem == local_stem:
+            continue
+        sources.append((nf.stem, nf))
 
     all_proxies = []
     seen_names = set()
@@ -5085,19 +5099,25 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
     test_extra = [
         "    url: \"https://www.gstatic.com/generate_204\"",
         "    interval: 300",
+        "    timeout: 3000",
         "    tolerance: 50",
+        "    max-failed-times: 2",
         "    lazy: true",
     ]
     fb_extra = [
         "    url: \"https://www.gstatic.com/generate_204\"",
         "    interval: 300",
+        "    timeout: 3000",
+        "    max-failed-times: 2",
         "    lazy: true",
     ]
     lb_extra = [
         "    strategy: consistent-hashing",
         "    url: \"https://www.gstatic.com/generate_204\"",
         "    interval: 300",
-        "    lazy: true",
+        "    timeout: 3000",
+        "    max-failed-times: 2",
+        "    lazy: false",
     ]
 
     if proxy_names:
@@ -5938,6 +5958,131 @@ hub_merge_now() { # hub_merge_now [quiet]
     fi
 }
 
+# 一键汇总所有 YAML 并更新订阅: 刷新本机 YAML -> 清理本机重复旧副本 -> 更新引擎并合并全部 YAML -> 重启服务 -> 节点连通性探活
+hub_sync_and_update_all() {
+    [ -f "$HUB_ENV" ] || { red "本机尚未初始化汇总中心 (请先选 1 部署)"; return 1; }
+    ui_banner "Q-PLUS Hub  ·  一键汇总所有 YAML 并更新订阅" "刷新本机 · 聚合全部节点 · 探活校验 · 重载服务"
+
+    local inc_local local_stem=""
+    inc_local=$(env_get "$HUB_ENV" HUB_INCLUDE_LOCAL 1)
+    if [ "$inc_local" = 1 ] && [ -f "$CONF_DIR/inbounds.json" ]; then
+        purple "[1/4] 正在刷新本机最新 clash-meta.yaml (检测最新公网 IP / SNI / 凭据) ..."
+        CACHED_IP=""
+        if build_node_artifacts --no-push; then
+            green "  ✓ 本机节点 YAML 已刷新: $CLASH_FILE"
+        else
+            yellow "  ! 本机节点 YAML 刷新失败, 将继续汇总已有文件"
+        fi
+        local_stem=$(get_hostname)
+        if [ -f "$SYNC_ENV" ]; then
+            local sn; sn=$(env_get "$SYNC_ENV" NODE_NAME "")
+            [ -n "$sn" ] && local_stem=$sn
+        fi
+        if [ -n "$local_stem" ] && [ -f "$HUB_NODES_DIR/${local_stem}.yaml" ]; then
+            rm -f "$HUB_NODES_DIR/${local_stem}.yaml" "$HUB_NODES_DIR/${local_stem}.meta" 2>/dev/null || true
+            yellow "  已清理 $HUB_NODES_DIR/${local_stem}.yaml 旧副本 (已改为始终优先合并最新 $CLASH_FILE)"
+        fi
+    else
+        purple "[1/4] 本机未启用本机节点收录或未安装 sing-box, 直接汇总 $HUB_NODES_DIR/*.yaml ..."
+    fi
+
+    purple "[2/4] 正在更新汇总引擎并聚合全部 YAML 文件 ..."
+    ensure_hub_script
+    local out tn tp rp
+    out=$(python3 "$HUB_SCRIPT" merge 2>&1) || {
+        red "汇总合并 YAML 失败: $out"
+        return 1
+    }
+    tn=$(jq -r '.total_nodes // 0' <<<"$out" 2>/dev/null || echo "?")
+    tp=$(jq -r '.total_proxies // 0' <<<"$out" 2>/dev/null || echo "?")
+    rp=$(jq -r '.rule_profile // "meta-mrs"' <<<"$out" 2>/dev/null || echo "meta-mrs")
+    green "  ✓ 汇总完成: 共聚合 ${tn} 个 YAML 源、${tp} 条代理 (规则集: ${rp}, 负载均衡已启用主动健康检查)"
+
+    purple "[3/4] 正在重启 q-plus-hub 订阅服务并刷新 ETag ..."
+    svc_restart q-plus-hub >/dev/null 2>&1 || true
+    sleep 1
+    if svc_is_active q-plus-hub; then
+        green "  ✓ q-plus-hub 服务运行正常"
+    else
+        red "  ✗ q-plus-hub 服务重启失败, 请查看日志: $HUB_LOG"
+    fi
+
+    purple "[4/4] 正在汇总节点明细并快速探活各源 TCP (Reality) 端口 (超时 2s) ..."
+    python3 - "$out" <<'PY_PROBE' || true
+import concurrent.futures, json, pathlib, re, socket, sys, time
+
+data = json.loads(sys.argv[1])
+nodes = data.get("nodes") or []
+if not nodes:
+    print("  (当前未发现任何可汇总的节点 YAML)")
+    sys.exit(0)
+
+def parse_tcp_target(path_str):
+    p = pathlib.Path(path_str)
+    if not p.is_file():
+        return None, None
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    # 优先提取 vless (TCP) 的 server 和 port 进行快速 TCP 连通性探活
+    blocks = re.split(r"\n(?=\s*-\s+name:)", txt)
+    for b in blocks:
+        if re.search(r"type\s*:\s*[\"']?vless[\"']?", b):
+            ms = re.search(r"server\s*:\s*[\"']?([^\s\"'#]+)[\"']?", b)
+            mp = re.search(r"port\s*:\s*([0-9]+)", b)
+            if ms and mp:
+                return ms.group(1), int(mp.group(1))
+    ms = re.search(r"server\s*:\s*[\"']?([^\s\"'#]+)[\"']?", txt)
+    mp = re.search(r"port\s*:\s*([0-9]+)", txt)
+    if ms and mp:
+        return ms.group(1), int(mp.group(1))
+    return None, None
+
+def probe(item):
+    host, port = parse_tcp_target(item.get("file", ""))
+    if not host or not port:
+        return item, "SKIP", None, None, None
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=2.0):
+            ms = int((time.monotonic() - t0) * 1000)
+            return item, "OK", ms, host, port
+    except Exception:
+        return item, "FAIL", None, host, port
+
+dead = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    results = list(ex.map(probe, nodes))
+
+for item, st, ms, host, port in results:
+    name = item.get("node", "?")
+    cnt = item.get("proxies", 0)
+    src = "本机" if item.get("file", "") == "/etc/sing-box/clash-meta.yaml" else "nodes"
+    if st == "OK":
+        print(f"  \033[1;32m●\033[0m {name:<22} 代理:{cnt:<2}  来源:{src:<5}  TCP({host}:{port}) \033[1;32m正常 {ms}ms\033[0m")
+    elif st == "FAIL":
+        dead.append(name)
+        print(f"  \033[1;31m●\033[0m {name:<22} 代理:{cnt:<2}  来源:{src:<5}  TCP({host}:{port}) \033[1;31m超时/不可达\033[0m")
+    else:
+        print(f"  \033[1;33m●\033[0m {name:<22} 代理:{cnt:<2}  来源:{src:<5}  (无 TCP 探活目标)")
+
+if dead:
+    print("")
+    print(f"  \033[1;33m⚠ 检测到 {len(dead)} 台节点 TCP 探活超时 ({', '.join(dead)}): 若为已下线/换 IP 残留的僵尸节点,\033[0m")
+    print("  \033[1;33m  请进入菜单 31 -> 3 移除失效节点 (或检查对应 VPS 安全组 TCP 端口是否放行)!\033[0m")
+PY_PROBE
+
+    local hub_port sub_tok tls_cert tls_key scheme=http ip
+    hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
+    sub_tok=$(env_get "$HUB_ENV" HUB_SUB_TOKEN "")
+    tls_cert=$(env_get "$HUB_ENV" HUB_TLS_CERT "")
+    tls_key=$(env_get "$HUB_ENV" HUB_TLS_KEY "")
+    [ -n "$tls_cert" ] && [ -n "$tls_key" ] && [ -f "$tls_cert" ] && [ -f "$tls_key" ] && scheme=https
+    ip=$(get_ip); [ -n "$ip" ] || ip='<汇总VPS_IP>'
+    echo
+    ui_hr light
+    green "最新订阅已生效! 请在 Clash Verge Rev / FlClash / Mihomo 中点击「更新订阅」:"
+    echo "  ${scheme}://${ip}:${hub_port}/sub/${sub_tok}"
+}
+
 hub_show_info() {
     [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 31 中选 1 初始化)"; return 1; }
     local hub_port push_tok sub_tok rule_prof tls_cert tls_key scheme=http ip
@@ -6061,18 +6206,18 @@ hub_sync_menu() {
         ui_banner "Q-PLUS  ·  多 VPS 节点自动同步与 YAML 汇总中心" "本机角色: ${role_hint}"
         echo
         ui_sec "汇总中心端 (在一台主 VPS 上启用)" "合并多机 YAML + >1k★ GitHub 主流分流 + 订阅服务"
-        ui_row1 1 "部署 / 配置汇总中心 (Hub)"     "开启推送接收与统一 Mihomo YAML 订阅服务" "accent" 26
-        ui_row1 2 "查看订阅链接与节点绑定密钥"    "获取客户端订阅 URL 及其他 VPS 的绑定参数" "" 26
-        ui_row1 3 "管理已汇总的 VPS 节点"         "查看各台 VPS 上报状态、移除下线节点" "" 26
-        ui_row1 4 "立即重新合并 merged.yaml"      "手动触发聚合去重与分流规则刷新" "" 26
-        ui_row1 5 "切换 GitHub 高星分流规则集"    "MetaCubeX .mrs (5.8k★) / Loyalsoldier+blackmatrix7 (29k★)" "" 26
-        ui_row1 6 "轮换订阅与推送密钥 (rotate)"   "重新生成 HUB_SUB_TOKEN 与 HUB_PUSH_TOKEN, 旧链接立即失效" "" 26
-        ui_row1 7 "卸载汇总中心 (Hub)"            "停止并删除汇总服务与 merged.yaml" "danger" 26
+        ui_row1 1 "部署 / 配置汇总中心 (Hub)"     "开启推送接收与统一 Mihomo YAML 订阅服务" "accent" 30
+        ui_row1 2 "查看订阅链接与节点绑定密钥"    "获取客户端订阅 URL 及其他 VPS 的绑定参数" "" 30
+        ui_row1 3 "管理已汇总的 VPS 节点"         "查看各台 VPS 上报状态、移除下线节点" "" 30
+        ui_row1 4 "一键汇总所有 YAML 并更新订阅"  "刷新本机 YAML + 聚合全部节点 + 探活校验 + 重启订阅服务" "accent" 30
+        ui_row1 5 "切换 GitHub 高星分流规则集"    "MetaCubeX .mrs (5.8k★) / Loyalsoldier+blackmatrix7 (29k★)" "" 30
+        ui_row1 6 "轮换订阅与推送密钥 (rotate)"   "重新生成 HUB_SUB_TOKEN 与 HUB_PUSH_TOKEN, 旧链接立即失效" "" 30
+        ui_row1 7 "卸载汇总中心 (Hub)"            "停止并删除汇总服务与 merged.yaml" "danger" 30
         echo
         ui_sec "节点端 (在每台代理 VPS 上启用)" "安装/改端口/重置密钥/换 SNI 时自动推送 YAML"
-        ui_row1 8 "绑定汇总中心 (开启自动同步)"   "支持 HTTP Token 推送或 SSH/SCP 免密推送" "accent" 26
-        ui_row1 9 "立即刷新并推送本机 YAML"       "重新检测 IP、更新 clash-meta.yaml 并推送" "" 26
-        ui_row1 10 "取消本机自动同步"             "移除 sync.env, 停止向汇总中心推送" "danger" 26
+        ui_row1 8 "绑定汇总中心 (开启自动同步)"   "支持 HTTP Token 推送或 SSH/SCP 免密推送" "accent" 30
+        ui_row1 9 "立即刷新并推送本机 YAML"       "重新检测 IP、更新 clash-meta.yaml 并推送" "" 30
+        ui_row1 10 "取消本机自动同步"             "移除 sync.env, 停止向汇总中心推送" "danger" 30
         echo
         ui_row1 0 "返回主菜单" "" "muted"
         ui_hr light
@@ -6082,7 +6227,7 @@ hub_sync_menu() {
             1)  init_hub; pause ;;
             2)  hub_show_info; pause ;;
             3)  hub_manage_nodes; pause ;;
-            4)  hub_merge_now; pause ;;
+            4)  hub_sync_and_update_all; pause ;;
             5)  hub_switch_rules; pause ;;
             6)  hub_rotate_tokens; pause ;;
             7)  uninstall_hub; pause ;;
@@ -7647,12 +7792,13 @@ case "${1:-menu}" in
                 ;;
             auto)      init_hub auto ;;
             merge)     hub_merge_now ;;
+            update|refresh) hub_sync_and_update_all ;;
             info)      hub_show_info ;;
             nodes)     hub_manage_nodes ;;
             rules)     hub_switch_rules ;;
             rotate)    hub_rotate_tokens ;;
             uninstall) uninstall_hub ;;
-            *)         echo "用法: q hub [menu|auto|init|info|merge|nodes|rules|rotate|uninstall]" >&2; exit 2 ;;
+            *)         echo "用法: q hub [menu|auto|init|info|merge|update|nodes|rules|rotate|uninstall]" >&2; exit 2 ;;
         esac
         ;;
     update)
