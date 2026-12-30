@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.6 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.7 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
 #   * 一键全套部署: 自动依次执行 sing-box / 系统自动补丁重启 / 软件日更 / AGH / 规则 / Teleproxy / TP自更
 #   * 代理节点    : sing-box (VLESS-Reality / Hysteria2 / TUIC v5, 非共享CDN防偷跑 SNI 选优, 防 BT/SSRF 路由, 本地订阅/二维码)
-#   * 网络加速    : 自适应 BBR 拥塞控制 + QUIC/UDP 缓冲区调优 (消除 Hysteria2/TUIC 丢包限速)
+#   * 网络加速    : 自适应 BBR 拥塞控制 + QUIC/UDP 缓冲区调优 + 内核防 SYN 洪水/路由重定向安全加固
 #   * 系统补丁    : 各发行版原生自动安全更新 (每日北京时间 07:00, 内核更新自动重启) + 漏洞扫描
 #   * 软件自动更新: 每日北京时间 07:30 (错峰避开 07:00 系统补丁重启) 自动更新 Q-PLUS / sing-box / AGH / Teleproxy (API 限流回退 + 失败回滚)
 #   * 去广告 DNS  : AdGuardHome (127.0.0.1:5353, 并行 DoH + 乐观缓存 + 去限速) + adblockdns + anti-AD (支持轻量模式)
 #                   订阅前后自检 + 关键域名白名单 + DNS 看门狗 (异常自动切回系统 DNS)
 #   * Teleproxy   : Telegram MTProto Docker 容器部署 + 独立镜像自动更新 (Direct-to-DC + Fake-TLS + 随机填充 + 容器加固)
 #   * 多节点汇总  : 多 VPS 节点变更自动更新并推送 YAML -> 汇总中心 VPS 自动合并去重 + >1k★ GitHub 主流分流规则 + 一键订阅
-#   * 维护与诊断  : 一键健康诊断 (q doctor)、网卡流量与 Reality 回落防偷跑审计 (q traffic)、更新变更查看 (q changelog/diff)、备份/清理、日志查看
+#   * 维护与诊断  : 一键健康诊断 (q doctor)、一键安全加固 (q harden)、网卡流量防偷跑审计 (q traffic)、更新变更查看 (q changelog/diff)、备份/清理、日志查看
 #
-# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q version|changelog|diff|status|doctor|traffic|sni|sync|hub|sub|bbr|ports|update|restart|backup|clean)
+# 用法:  sudo bash q-plus.sh   (首次运行后可直接输入 q 或 Q, 支持 q version|changelog|diff|status|doctor|harden|traffic|sni|sync|hub|sub|bbr|ports|update|restart|backup|clean)
 # ============================================================================
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.6"
+SCRIPT_VERSION="1.0.7"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,16 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.7 (2026-12-31) ===
+- 全栈纵深安全加固 (不影响任何日常代理速度、IPv6 与多设备体验):
+  * 汇总中心 (q-plus-hub.py) 新增防爆破速率限制: 单 IP 5 分钟内认证失败 >=10 次自动限流封禁 10 分钟 (返回 HTTP 429 + Retry-After), 认证成功自动清零
+  * 修复 /import/<TOKEN> 仅对本机回环反代信任 X-Forwarded-Proto (防止公网伪造协议头), 补全严格 CSP / X-Frame-Options: DENY / X-Content-Type-Options / Referrer-Policy 安全响应头, 隐藏 Server 版本指纹, 脱敏 500 内部异常, 启用 TLSv1.2+ 最低协议版本
+  * 消除敏感临时文件 TOCTOU 竞态窗口 (mktemp 统一在 umask 077 下创建), 将 state.env 与历史备份恢复权限统一收紧至 600/700
+  * 内核网络调优 (optimize_network) 同步启用防 SYN 洪水 (tcp_syncookies)、宽松反向路径校验 (rp_filter=2)、禁用 ICMP 路由重定向与源路由、防 TIME-WAIT 攻击 (tcp_rfc1337)
+  * 强化 sing-box.service 与 q-plus-hub.service 的 systemd 沙箱隔离 (ProtectSystem/ProtectHome/ProtectKernel*/RestrictSUIDSGID/LockPersonality)
+  * 新增菜单 14 / sudo q harden 一键安全加固: 自动校准敏感文件 600/700 权限、补齐旧节点 Reality max_time_difference 防重放、应用内核安全参数、刷新沙箱化服务单元、可选一键启用 Fail2ban SSH 防爆破
+  * 升级 sudo q doctor 安全基线审计: 新增敏感文件权限、内核安全参数、SSH 防爆破状态与 Hub 明文暴露提醒; 主菜单顺延整理为 1-34
+
 === v1.0.6 (2026-12-31) ===
 - 汇总中心客户端一键订阅全面支持 v2rayNG 一键导入:
   * 合并 YAML 时自动同步生成全节点标准 URI Base64 订阅 (/etc/q-plus-hub/merged.b64, 完整支持 VLESS-Reality / Hysteria2 / TUIC / Trojan / SS)
@@ -336,7 +346,7 @@ trap cleanup_on_exit EXIT
 
 ensure_agh_tmp() {
     if [ -z "${AGH_TMP:-}" ] || [ ! -f "$AGH_TMP" ]; then
-        AGH_TMP=$(mktemp)
+        AGH_TMP=$(umask 077; mktemp)
     fi
 }
 
@@ -675,14 +685,14 @@ kv_set() { # kv_set FILE KEY VALUE [MODE]
     if [ -z "$m" ] && [ -f "$f" ]; then
         old_mode=$(stat -c '%a' "$f" 2>/dev/null || echo 644)
     fi
-    tmp=$(mktemp "$dir/.kv.XXXXXX") || return 1
+    tmp=$(umask 077; mktemp "$dir/.kv.XXXXXX") || return 1
     [ -f "$f" ] && grep -v "^${k}=" "$f" >"$tmp" 2>/dev/null || true
     printf '%s=%s\n' "$k" "$v" >>"$tmp" || { rm -f "$tmp"; return 1; }
     chmod "${m:-${old_mode:-644}}" "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
 }
 
-set_state()   { kv_set "$STATE" "$1" "$2"; }
+set_state()   { kv_set "$STATE" "$1" "$2" 600; }
 set_agh_env() { kv_set "$AGH_ENV" "$1" "$2" 600; }
 
 get_ip() {
@@ -1328,10 +1338,10 @@ case "${1:-all}" in
         scan_vuln || true
         ;;
     all)
-        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script || rc=$?; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 18 可手动更新)"; fi
-        if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update || rc=$?; else log "sing-box 已设为仅手动更新, 跳过 (菜单 16 可手动更新)"; fi
-        if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh || rc=$?; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 17 可手动更新)"; fi
-        if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy || rc=$?; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 25 可手动更新)"; fi
+        if [ "${AUTO_SELF:-1}" = 1 ]; then update_self_script || rc=$?; else log "Q-PLUS 脚本已设为仅手动更新, 跳过 (菜单 19 可手动更新)"; fi
+        if [ "${AUTO_CORE:-1}" = 1 ]; then update_core update || rc=$?; else log "sing-box 已设为仅手动更新, 跳过 (菜单 17 可手动更新)"; fi
+        if [ "${AUTO_AGH:-1}" = 1 ]; then update_agh || rc=$?; else log "AdGuardHome 已设为仅手动更新, 跳过 (菜单 18 可手动更新)"; fi
+        if [ "${AUTO_TP:-1}" = 1 ]; then update_teleproxy || rc=$?; else log "Teleproxy 已设为仅手动更新, 跳过 (菜单 26 可手动更新)"; fi
         if [ -f "$WORK_DIR/sync.env" ] && [ -x /usr/local/bin/q-plus.sh ]; then
             /usr/local/bin/q-plus.sh push >/dev/null 2>&1 && log "已检查并同步节点 YAML 至汇总中心" || log "同步节点 YAML 至汇总中心失败 (下次重试)"
         fi
@@ -2134,7 +2144,9 @@ gen_config() {
 }
 EOF
 
-    cat >"$CONF_DIR/inbounds.json" <<EOF
+    (
+        umask 077
+        cat >"$CONF_DIR/inbounds.json" <<EOF
 {
   "inbounds": [
     {
@@ -2195,7 +2207,8 @@ EOF
   ]
 }
 EOF
-    chmod 600 "$CONF_DIR/inbounds.json"
+        chmod 600 "$CONF_DIR/inbounds.json"
+    )
 
     cat >"$CONF_DIR/outbounds.json" <<EOF
 {
@@ -2226,6 +2239,13 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 ExecStartPre=$SB_BIN check -C $CONF_DIR
 ExecStart=$SB_BIN run -C $CONF_DIR
 ExecReload=/bin/kill -HUP \$MAINPID
@@ -2996,7 +3016,7 @@ optimize_network() { # optimize_network [auto]
     mkdir -p /etc/sysctl.d
     [ -f "$NET_SYSCTL_CONF_OLD" ] && rm -f "$NET_SYSCTL_CONF_OLD"
     {
-        echo "# Generated by Q-PLUS: TCP BBR + QUIC/UDP buffer tuning (RAM=${mem_mb}MiB)"
+        echo "# Generated by Q-PLUS: TCP BBR + QUIC/UDP buffer tuning + kernel security hardening (RAM=${mem_mb}MiB)"
         if [ "$bbr_ok" -eq 1 ]; then
             echo "net.core.default_qdisc = fq"
             echo "net.ipv4.tcp_congestion_control = bbr"
@@ -3011,6 +3031,23 @@ optimize_network() { # optimize_network [auto]
         echo "net.ipv4.tcp_fastopen = 3"
         echo "net.ipv4.tcp_slow_start_after_idle = 0"
         echo "net.ipv4.tcp_mtu_probing = 1"
+        echo "# Kernel network security hardening (anti-SYN-flood / anti-spoof / anti-ICMP-redirect)"
+        echo "net.ipv4.tcp_syncookies = 1"
+        echo "net.ipv4.tcp_rfc1337 = 1"
+        echo "net.ipv4.conf.all.rp_filter = 2"
+        echo "net.ipv4.conf.default.rp_filter = 2"
+        echo "net.ipv4.conf.all.accept_redirects = 0"
+        echo "net.ipv4.conf.default.accept_redirects = 0"
+        echo "net.ipv6.conf.all.accept_redirects = 0"
+        echo "net.ipv6.conf.default.accept_redirects = 0"
+        echo "net.ipv4.conf.all.send_redirects = 0"
+        echo "net.ipv4.conf.default.send_redirects = 0"
+        echo "net.ipv4.conf.all.accept_source_route = 0"
+        echo "net.ipv4.conf.default.accept_source_route = 0"
+        echo "net.ipv6.conf.all.accept_source_route = 0"
+        echo "net.ipv6.conf.default.accept_source_route = 0"
+        echo "net.ipv4.icmp_echo_ignore_broadcasts = 1"
+        echo "net.ipv4.icmp_ignore_bogus_error_responses = 1"
     } >"$NET_SYSCTL_CONF"
     chmod 644 "$NET_SYSCTL_CONF"
 
@@ -3024,11 +3061,193 @@ optimize_network() { # optimize_network [auto]
     cur_rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
 
     if [ "$cur_cc" = bbr ]; then
-        green "内核网络调优完成: BBR=${cur_cc} (${cur_qdisc}) | UDP 缓冲区=$((cur_rmem / 1048576)) MiB (配置: $NET_SYSCTL_CONF)"
+        green "内核网络调优与安全加固完成: BBR=${cur_cc} (${cur_qdisc}) | UDP 缓冲区=$((cur_rmem / 1048576)) MiB | SYN Cookie/防重定向已启用 ($NET_SYSCTL_CONF)"
     else
-        yellow "已优化 UDP/TCP 缓冲区 ($((cur_rmem / 1048576)) MiB), 但当前内核未启用 BBR (拥塞控制: ${cur_cc}, 内核: $(uname -r))"
+        yellow "已优化 UDP/TCP 缓冲区 ($((cur_rmem / 1048576)) MiB) 并启用内核网络安全参数, 但当前内核未启用 BBR (拥塞控制: ${cur_cc}, 内核: $(uname -r))"
     fi
     return 0
+}
+
+# ============================================================================
+# 一键安全加固: 敏感文件权限 / 内核防攻击参数 / Reality 防重放 / 沙箱服务单元 / SSH 防爆破
+# ============================================================================
+harden_file_perms() { # harden_file_perms [quiet]
+    local mode=${1:-verbose} fixed=0 d p cur_m
+    for d in "$CONF_DIR" "$HUB_DIR" "$HUB_NODES_DIR" "$BACKUP_DIR"; do
+        [ -d "$d" ] || continue
+        cur_m=$(stat -c '%a' "$d" 2>/dev/null || echo "")
+        chown root:root "$d" 2>/dev/null || true
+        if [ "$cur_m" != "700" ]; then
+            chmod 700 "$d" 2>/dev/null && fixed=$((fixed + 1)) || true
+        fi
+    done
+
+    local secret_files=(
+        "$CONF_DIR/inbounds.json" "$WORK_DIR/private.key" "$STATE"
+        "$URL_FILE" "$SUB_FILE" "$CLASH_FILE" "$SYNC_ENV"
+        "$TP_ENV" "$TP_URL_FILE"
+        "$AGH_CURLRC" "$AGH_ENV" "$AGH_DIR/AdGuardHome.yaml"
+        "$HUB_ENV" "$HUB_MERGED_YAML" "$HUB_DIR/merged.b64" "$HUB_DIR/node-tokens.env"
+        "$HUB_LOG" "$SYNC_LOG"
+    )
+    if [ -d "$HUB_NODES_DIR" ]; then
+        for p in "$HUB_NODES_DIR"/*.yaml "$HUB_NODES_DIR"/*.meta; do
+            [ -f "$p" ] && secret_files+=("$p")
+        done
+    fi
+    for p in "${secret_files[@]}"; do
+        [ -f "$p" ] || continue
+        cur_m=$(stat -c '%a' "$p" 2>/dev/null || echo "")
+        chown root:root "$p" 2>/dev/null || true
+        if [ "$cur_m" != "600" ] && [ "$cur_m" != "400" ]; then
+            chmod 600 "$p" 2>/dev/null && fixed=$((fixed + 1)) || true
+        fi
+    done
+
+    if [ "$mode" != quiet ]; then
+        if [ "$fixed" -gt 0 ]; then
+            green "  ✓ 已收紧 ${fixed} 处敏感目录/凭据文件权限 (目录 700 / 密钥与配置 600)"
+        else
+            green "  ✓ 全部敏感目录与凭据文件权限均符合最小权限基线 (700/600)"
+        fi
+    fi
+    return 0
+}
+
+install_fail2ban_sshd() {
+    purple "正在安装并配置 Fail2ban SSH 防爆破保护 ..."
+    if ! command -v fail2ban-client >/dev/null 2>&1; then
+        pkg_install fail2ban || { red "安装 fail2ban 失败 (CentOS/Rocky/Alma 可先启用 EPEL 仓库后重试)"; return 1; }
+    fi
+    local f2b_backend="auto"
+    if [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ] && [ "$INIT_SYS" = systemd ]; then
+        f2b_backend="systemd"
+        if [ "$PKG_MGR" = apt ]; then
+            pkg_install python3-systemd >/dev/null 2>&1 || true
+        fi
+    fi
+    mkdir -p /etc/fail2ban/jail.d
+    cat >/etc/fail2ban/jail.d/q-plus-sshd.local <<EOF
+# Managed by Q-PLUS: SSH brute-force protection
+[sshd]
+enabled = true
+backend = ${f2b_backend}
+maxretry = 5
+findtime = 10m
+bantime = 1h
+EOF
+    chmod 644 /etc/fail2ban/jail.d/q-plus-sshd.local
+    svc_enable_now fail2ban || true
+    svc_restart fail2ban >/dev/null 2>&1 || true
+    sleep 1
+    if svc_is_active fail2ban; then
+        green "  ✓ Fail2ban SSH 防爆破已启用 (backend=${f2b_backend}, 10分钟内失败5次自动封禁1小时)"
+        return 0
+    else
+        rm -f /etc/fail2ban/jail.d/q-plus-sshd.local
+        yellow "  ! Fail2ban 启动失败, 已回退临时配置 (请检查 journalctl -u fail2ban 或确认 rsyslog / python3-systemd 已安装)"
+        return 1
+    fi
+}
+
+harden_system() { # harden_system [--fail2ban|--auto]
+    local arg=${1:-}
+    ui_banner "Q-PLUS v${SCRIPT_VERSION}  ·  一键安全加固 (harden)" "权限基线 · 内核防攻击 · Reality防重放 · 服务沙箱 · SSH防爆破"
+
+    echo
+    purple "[1/5] 校验并收紧敏感目录、私钥与配置文件权限 ..."
+    harden_file_perms verbose
+    if [ -f "$AGH_DIR/AdGuardHome.yaml" ]; then
+        agh_lock_local quiet && green "  ✓ AdGuardHome 已确认锁定仅监听本机回环 127.0.0.1" || yellow "  ! AdGuardHome 本地锁定检查未通过, 请手动运行 sudo q agh-lock"
+    fi
+
+    echo
+    purple "[2/5] 应用内核网络安全参数 (SYN Cookie / 宽松反向路径 / 防路由重定向) 与 BBR/UDP 调优 ..."
+    optimize_network auto
+
+    echo
+    purple "[3/5] 检查 Reality 防重放时间窗 (max_time_difference) ..."
+    if [ -f "$CONF_DIR/inbounds.json" ] && command -v jq >/dev/null 2>&1; then
+        local cur_mtd tmp_in
+        cur_mtd=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.max_time_difference // empty' "$CONF_DIR/inbounds.json" 2>/dev/null)
+        if [ -n "$cur_mtd" ]; then
+            green "  ✓ Reality 防重放时间窗已启用 (max_time_difference=${cur_mtd})"
+        else
+            (umask 077; cp -p "$CONF_DIR/inbounds.json" "$CONF_DIR/inbounds.json.bak") || true
+            tmp_in=$(umask 077; mktemp "$CONF_DIR/.inbounds.XXXXXX") || tmp_in=""
+            if [ -n "$tmp_in" ] && jq '(.inbounds[] | select(.tag=="vless-reality")).tls.reality.max_time_difference = "2m"' "$CONF_DIR/inbounds.json" >"$tmp_in"; then
+                chmod 600 "$tmp_in" && mv -f "$tmp_in" "$CONF_DIR/inbounds.json"
+                if [ -x "$SB_BIN" ] && "$SB_BIN" check -C "$CONF_DIR" >/dev/null 2>&1; then
+                    svc_restart sing-box >/dev/null 2>&1 && sleep 2
+                    if svc_is_active sing-box; then
+                        rm -f "$CONF_DIR/inbounds.json.bak"
+                        green "  ✓ 已自动为 vless-reality 补齐 max_time_difference=\"2m\" 并平滑重载 sing-box"
+                    else
+                        mv -f "$CONF_DIR/inbounds.json.bak" "$CONF_DIR/inbounds.json"; chmod 600 "$CONF_DIR/inbounds.json"
+                        svc_restart sing-box >/dev/null 2>&1 || true
+                        yellow "  ! 重载 sing-box 失败, 已自动回滚 inbounds.json"
+                    fi
+                else
+                    mv -f "$CONF_DIR/inbounds.json.bak" "$CONF_DIR/inbounds.json"; chmod 600 "$CONF_DIR/inbounds.json"
+                    yellow "  ! sing-box 配置校验未通过, 已回滚 inbounds.json"
+                fi
+            else
+                [ -n "$tmp_in" ] && rm -f "$tmp_in"
+                rm -f "$CONF_DIR/inbounds.json.bak"
+                yellow "  ! 补齐 max_time_difference 失败, 请稍后通过菜单 7 切换域名重新生成"
+            fi
+        fi
+    else
+        echo "  (未安装 sing-box, 跳过)"
+    fi
+
+    echo
+    purple "[4/5] 刷新 systemd 沙箱化服务单元与 Hub 防爆破引擎 ..."
+    local sb_old_h="" sb_new_h="" hub_old_h="" hub_new_h="" hub_u_old="" hub_u_new=""
+    if [ -x "$SB_BIN" ] && [ "$INIT_SYS" = systemd ]; then
+        [ -f /etc/systemd/system/sing-box.service ] && command -v sha256sum >/dev/null 2>&1 && sb_old_h=$(sha256sum /etc/systemd/system/sing-box.service | awk '{print $1}')
+        write_service
+        [ -f /etc/systemd/system/sing-box.service ] && command -v sha256sum >/dev/null 2>&1 && sb_new_h=$(sha256sum /etc/systemd/system/sing-box.service | awk '{print $1}')
+        if [ -n "$sb_old_h" ] && [ "$sb_old_h" != "$sb_new_h" ] && svc_is_active sing-box; then
+            svc_restart sing-box >/dev/null 2>&1 && green "  ✓ sing-box.service 沙箱隔离已升级并重启生效" || yellow "  ! sing-box 重启失败, 请检查日志"
+        else
+            green "  ✓ sing-box.service 沙箱隔离已处于最新状态"
+        fi
+    fi
+    if [ -f "$HUB_ENV" ]; then
+        [ -f "$HUB_SCRIPT" ] && command -v sha256sum >/dev/null 2>&1 && hub_old_h=$(sha256sum "$HUB_SCRIPT" | awk '{print $1}')
+        [ -f /etc/systemd/system/q-plus-hub.service ] && command -v sha256sum >/dev/null 2>&1 && hub_u_old=$(sha256sum /etc/systemd/system/q-plus-hub.service | awk '{print $1}')
+        ensure_hub_script
+        write_hub_service
+        [ -f "$HUB_SCRIPT" ] && command -v sha256sum >/dev/null 2>&1 && hub_new_h=$(sha256sum "$HUB_SCRIPT" | awk '{print $1}')
+        [ -f /etc/systemd/system/q-plus-hub.service ] && command -v sha256sum >/dev/null 2>&1 && hub_u_new=$(sha256sum /etc/systemd/system/q-plus-hub.service | awk '{print $1}')
+        if { [ "$hub_old_h" != "$hub_new_h" ] || [ "$hub_u_old" != "$hub_u_new" ]; } && svc_is_active q-plus-hub; then
+            svc_restart q-plus-hub >/dev/null 2>&1 && green "  ✓ Q-PLUS Hub 防爆破速率限制、安全响应头与沙箱单元已升级并生效" || yellow "  ! q-plus-hub 重启失败, 请检查日志"
+        else
+            green "  ✓ Q-PLUS Hub 安全引擎与服务单元已处于最新状态"
+        fi
+    fi
+
+    echo
+    purple "[5/5] SSH 安全与防爆破保护检查 (绝不自动修改 sshd_config 以防锁死连接) ..."
+    if svc_is_active fail2ban || svc_is_active sshguard; then
+        green "  ✓ 已检测到运行中的 SSH 防爆破守护进程 (fail2ban/sshguard)"
+    else
+        if [ "$arg" = "--fail2ban" ]; then
+            install_fail2ban_sshd
+        elif [ "$arg" != "--auto" ] && [ -t 0 ]; then
+            yellow "  ! 未检测到 Fail2ban / sshguard 正在运行。"
+            if ask_yn "  是否立即安装并启用 Fail2ban SSH 防爆破保护 (不影响代理端口, 仅保护 SSH)? [Y/n]" y; then
+                install_fail2ban_sshd
+            fi
+        else
+            yellow "  ! 未检测到 Fail2ban / sshguard; 可运行 sudo q harden --fail2ban 一键启用 SSH 防爆破。"
+        fi
+    fi
+
+    echo
+    ui_hr light
+    green "一键安全加固执行完毕! 建议运行 sudo q doctor 查看完整安全诊断报告。"
 }
 
 # ============================================================================
@@ -3168,7 +3387,7 @@ enable_sw_autoupdate() { # enable_sw_autoupdate [auto]
         systemctl list-timers sb-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
     echo "  说明: sing-box 与 Teleproxy 升级失败会自动回滚; 下载失败会自动重试并校验 SHA256。"
-    echo "  日志: $UPD_LOG (主菜单选 30 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 31 查看)"
 }
 
 disable_sw_autoupdate() {
@@ -3244,7 +3463,7 @@ enable_teleproxy_autoupdate() { # enable_teleproxy_autoupdate [auto]
     if [ "$INIT_SYS" = systemd ]; then
         systemctl list-timers sb-teleproxy-autoupdate.timer --no-pager 2>/dev/null | sed 's/^/  /'
     fi
-    echo "  日志: $UPD_LOG (主菜单选 30 查看)"
+    echo "  日志: $UPD_LOG (主菜单选 31 查看)"
 }
 
 disable_teleproxy_autoupdate() {
@@ -3620,7 +3839,7 @@ agh_choose_mode() {
 }
 
 agh_rules_menu() {
-    [ -f "$(agh_curlrc_path)" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome (菜单 19)"; return 1; }
+    [ -f "$(agh_curlrc_path)" ] || { red "未找到 AdGuardHome 凭据, 请先安装 AdGuardHome (菜单 20)"; return 1; }
     agh_choose_mode
     agh_subscribe
 }
@@ -3871,7 +4090,7 @@ setup_agh() { # setup_agh [auto]
         agh_lock_local quiet || true
         if [ ! -f "$(agh_curlrc_path)" ]; then
             if [ "$mode" = auto ]; then
-                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 19 输入管理员账号密码"
+                red "已有 AdGuardHome 但缺少凭据 ($AGH_CURLRC), 请先手动运行菜单 20 输入管理员账号密码"
                 return 1
             fi
             read -rp "AdGuardHome 管理员用户名: " u
@@ -4033,7 +4252,7 @@ EOF
     fi
     echo
     echo "测试拦截 (被拦截的域名应返回空或 0.0.0.0): dig +short @127.0.0.1 -p $AGH_DNS_PORT doubleclick.net"
-    [ "${AGH_RULE_MODE:-full}" = full ] && yellow "提示: 标准模式两份规则合计约 34 万条, AdGuardHome 约占 90MB 内存; 小内存机器可用菜单 20 切换为轻量模式。"
+    [ "${AGH_RULE_MODE:-full}" = full ] && yellow "提示: 标准模式两份规则合计约 34 万条, AdGuardHome 约占 90MB 内存; 小内存机器可用菜单 21 切换为轻量模式。"
 }
 
 uninstall_agh() {
@@ -4115,7 +4334,7 @@ ensure_docker() {
 install_teleproxy() { # install_teleproxy [auto]
     local mode=${1:-interactive}
     if [ -f "$TP_ENV" ] && command -v docker >/dev/null 2>&1 && docker inspect "$TP_NAME" >/dev/null 2>&1; then
-        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 25)"
+        yellow "检测到已部署 Teleproxy (Docker), 跳过安装。(如需升级请选菜单 26)"
         return 0
     fi
 
@@ -4550,11 +4769,18 @@ HUB_LOG = Path(os.environ.get("HUB_LOG", "/var/log/q-plus-hub.log"))
 MAX_BODY_BYTES = 256 * 1024
 MAX_LOG_BYTES = 512 * 1024
 MAX_REQ_SECONDS = 15.0
+AUTH_FAIL_WINDOW = 300.0
+AUTH_FAIL_MAX = 10
+AUTH_BAN_SECONDS = 600.0
+AUTH_MAX_TRACKED_IPS = 4096
+LOOPBACK_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 PROXY_TYPE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 YAML_DISALLOWED_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 MERGE_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
+AUTH_FAIL_LOCK = threading.Lock()
+AUTH_FAIL_MAP = {}  # ip -> {"fails": [mono_ts, ...], "ban_until": float}
 CONN_SEM = threading.BoundedSemaphore(32)
 SUB_TOKEN_LOG_RE = re.compile(r"(/(?:sub|import)/)[^/\s?]+")
 HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\[\]:-]+$")
@@ -4581,6 +4807,59 @@ REGION_DEFS = [
 
 def sanitize_str(s: str, max_len: int = 64) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", "", str(s or ""))[:max_len]
+
+
+def _prune_auth_map(now: float) -> None:
+    if len(AUTH_FAIL_MAP) < AUTH_MAX_TRACKED_IPS:
+        return
+    expired = [
+        ip for ip, rec in AUTH_FAIL_MAP.items()
+        if rec["ban_until"] <= now and (not rec["fails"] or (now - rec["fails"][-1]) > AUTH_FAIL_WINDOW)
+    ]
+    for ip in expired:
+        AUTH_FAIL_MAP.pop(ip, None)
+    if len(AUTH_FAIL_MAP) >= AUTH_MAX_TRACKED_IPS:
+        # Evict oldest unbanned entries first to keep memory strictly bounded
+        oldest = sorted(AUTH_FAIL_MAP.items(), key=lambda kv: (kv[1]["ban_until"] > now, kv[1]["fails"][-1] if kv[1]["fails"] else 0.0))
+        for ip, _ in oldest[: max(1, len(AUTH_FAIL_MAP) // 4)]:
+            AUTH_FAIL_MAP.pop(ip, None)
+
+
+def check_auth_ban(ip: str) -> int:
+    now = time.monotonic()
+    with AUTH_FAIL_LOCK:
+        rec = AUTH_FAIL_MAP.get(ip)
+        if not rec:
+            return 0
+        if rec["ban_until"] > now:
+            return max(1, int(rec["ban_until"] - now) + 1)
+        if rec["ban_until"] > 0 and rec["ban_until"] <= now:
+            rec["ban_until"] = 0.0
+        return 0
+
+
+def record_auth_fail(ip: str) -> bool:
+    now = time.monotonic()
+    cutoff = now - AUTH_FAIL_WINDOW
+    with AUTH_FAIL_LOCK:
+        _prune_auth_map(now)
+        rec = AUTH_FAIL_MAP.get(ip)
+        if rec is None:
+            rec = {"fails": [], "ban_until": 0.0}
+            AUTH_FAIL_MAP[ip] = rec
+        fails = [t for t in rec["fails"] if t >= cutoff]
+        fails.append(now)
+        rec["fails"] = fails
+        if len(fails) >= AUTH_FAIL_MAX:
+            rec["ban_until"] = now + AUTH_BAN_SECONDS
+            rec["fails"] = []
+            return True
+        return False
+
+
+def clear_auth_fail(ip: str) -> None:
+    with AUTH_FAIL_LOCK:
+        AUTH_FAIL_MAP.pop(ip, None)
 
 
 def log_msg(msg: str) -> None:
@@ -5436,8 +5715,12 @@ class ThreadingHTTPServerV6(ThreadingHTTPServer):
 
 def make_handler(cfg_ref: dict):
     class HubHandler(http.server.BaseHTTPRequestHandler):
-        server_version = "Q-PLUS-Hub/1.1"
+        server_version = "httpd"
+        sys_version = ""
         timeout = 10
+
+        def version_string(self):
+            return "httpd"
 
         def setup(self):
             self.request.settimeout(self.timeout)
@@ -5449,13 +5732,41 @@ def make_handler(cfg_ref: dict):
         def log_message(self, fmt, *args):
             log_msg(f"{self.client_address[0]} {fmt % args}")
 
-        def _send_json(self, code: int, obj: dict):
+        def _client_ip(self) -> str:
+            peer_ip = self.client_address[0]
+            if peer_ip in LOOPBACK_PEERS and self.headers.get("X-Real-IP"):
+                return sanitize_str(self.headers.get("X-Real-IP"), 64)
+            return sanitize_str(peer_ip, 64)
+
+        def _send_json(self, code: int, obj: dict, extra_headers: dict = None):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _guard_rate_limit(self) -> bool:
+            retry_after = check_auth_ban(self._client_ip())
+            if retry_after > 0:
+                self._send_json(
+                    429,
+                    {"ok": False, "error": "too many failed attempts, try again later"},
+                    {"Retry-After": str(retry_after)},
+                )
+                return False
+            return True
+
+        def _on_auth_fail(self) -> None:
+            cip = self._client_ip()
+            if record_auth_fail(cip):
+                log_msg(f"Auth rate-limit triggered for {cip} (locked {int(AUTH_BAN_SECONDS)}s after {AUTH_FAIL_MAX} failed attempts)")
 
         def _extract_auth_token(self) -> str:
             auth = self.headers.get("Authorization", "")
@@ -5467,11 +5778,13 @@ def make_handler(cfg_ref: dict):
                 return False
             expected = cfg.get("HUB_PUSH_TOKEN", "")
             if expected and hmac.compare_digest(token, expected):
+                clear_auth_fail(self._client_ip())
                 return True
             # 可选每节点独立密钥 (/etc/q-plus-hub/node-tokens.env: <node_name>=<token>), 仅限写入该节点自身
             if node_name and NODE_TOKENS_ENV.is_file():
                 nt = load_env(NODE_TOKENS_ENV).get(node_name, "")
                 if nt and hmac.compare_digest(token, nt):
+                    clear_auth_fail(self._client_ip())
                     return True
             return False
 
@@ -5492,12 +5805,16 @@ def make_handler(cfg_ref: dict):
             return "clash"
 
         def _serve_sub(self, cfg: dict, head_only: bool = False):
+            if not self._guard_rate_limit():
+                return
             parsed = urlparse(self.path)
             req_token = parsed.path[len("/sub/"):].strip("/")
             expected = cfg.get("HUB_SUB_TOKEN", "")
             if not expected or not hmac.compare_digest(req_token, expected):
+                self._on_auth_fail()
                 self._send_json(403, {"ok": False, "error": "forbidden"})
                 return
+            clear_auth_fail(self._client_ip())
             fmt = self._detect_sub_format(parsed.query)
             if not MERGED_YAML.is_file() or (fmt in ("v2ray", "raw") and not MERGED_B64.is_file()):
                 merge_all(cfg)
@@ -5527,6 +5844,9 @@ def make_handler(cfg_ref: dict):
                 self.send_header("ETag", etag)
                 self.send_header("Profile-Title", f"base64:{sub_title_b64}")
                 self.send_header("Profile-Update-Interval", interval)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Robots-Tag", "noindex, nofollow")
                 self.send_header("Cache-Control", "no-cache, must-revalidate")
                 self.end_headers()
                 return
@@ -5536,6 +5856,9 @@ def make_handler(cfg_ref: dict):
             self.send_header("Profile-Title", f"base64:{sub_title_b64}")
             self.send_header("Profile-Update-Interval", interval)
             self.send_header("ETag", etag)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Robots-Tag", "noindex, nofollow")
             self.send_header("Cache-Control", "no-cache, must-revalidate")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -5543,12 +5866,16 @@ def make_handler(cfg_ref: dict):
                 self.wfile.write(data)
 
         def _serve_import_page(self, cfg: dict, head_only: bool = False):
+            if not self._guard_rate_limit():
+                return
             parsed = urlparse(self.path)
             req_token = parsed.path[len("/import/"):].strip("/")
             expected = cfg.get("HUB_SUB_TOKEN", "")
             if not expected or not hmac.compare_digest(req_token, expected):
+                self._on_auth_fail()
                 self._send_json(403, {"ok": False, "error": "forbidden"})
                 return
+            clear_auth_fail(self._client_ip())
             if not MERGED_YAML.is_file() or not MERGED_B64.is_file():
                 merge_all(cfg)
 
@@ -5556,7 +5883,8 @@ def make_handler(cfg_ref: dict):
             if not raw_host or not HOST_HEADER_RE.match(raw_host):
                 port = cfg.get("HUB_PORT", "18888")
                 raw_host = f"127.0.0.1:{port}"
-            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            peer_ip = self.client_address[0]
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() if peer_ip in LOOPBACK_PEERS else ""
             if xfp in ("http", "https"):
                 scheme = xfp
             else:
@@ -5650,6 +5978,8 @@ function ok() {{
 """.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Robots-Tag", "noindex, nofollow")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -5665,6 +5995,7 @@ function ok() {{
             if path == "/health":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 return
             if path.startswith("/sub/"):
@@ -5694,7 +6025,10 @@ function ok() {{
                 return
 
             if path == "/api/nodes":
+                if not self._guard_rate_limit():
+                    return
                 if not self._check_push_auth(cfg):
+                    self._on_auth_fail()
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
                 nodes = []
@@ -5724,11 +6058,14 @@ function ok() {{
             if not path.startswith("/api/push/"):
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
+            if not self._guard_rate_limit():
+                return
             node_name = path[len("/api/push/"):].strip("/")
             if not NODE_NAME_RE.match(node_name):
                 self._send_json(400, {"ok": False, "error": "invalid node name"})
                 return
             if not self._check_push_auth(cfg, node_name=node_name):
+                self._on_auth_fail()
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
 
@@ -5785,15 +6122,12 @@ function ok() {{
                         os.unlink(tmp)
                     except OSError:
                         pass
-                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    log_msg(f"Failed to persist node '{node_name}': {exc}")
+                    self._send_json(500, {"ok": False, "error": "internal server error"})
                     return
 
                 now_bj = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S UTC+8")
-                peer_ip = self.client_address[0]
-                if peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and self.headers.get("X-Real-IP"):
-                    src_ip = sanitize_str(self.headers.get("X-Real-IP"), 64)
-                else:
-                    src_ip = sanitize_str(peer_ip, 64)
+                src_ip = self._client_ip()
                 meta = {
                     "node": node_name,
                     "proxies": len(parsed_proxies),
@@ -5801,10 +6135,19 @@ function ok() {{
                     "source_ip": src_ip,
                 }
                 mfd, mtmp = tempfile.mkstemp(dir=str(NODES_DIR), prefix=f".{node_name}-m-", suffix=".tmp")
-                with os.fdopen(mfd, "w", encoding="utf-8", newline="\n") as mfh:
-                    mfh.write(json.dumps(meta, ensure_ascii=False, indent=2))
-                os.chmod(mtmp, 0o600)
-                os.replace(mtmp, NODES_DIR / f"{node_name}.meta")
+                try:
+                    with os.fdopen(mfd, "w", encoding="utf-8", newline="\n") as mfh:
+                        mfh.write(json.dumps(meta, ensure_ascii=False, indent=2))
+                    os.chmod(mtmp, 0o600)
+                    os.replace(mtmp, NODES_DIR / f"{node_name}.meta")
+                except Exception as exc:
+                    try:
+                        os.unlink(mtmp)
+                    except OSError:
+                        pass
+                    log_msg(f"Failed to persist metadata for '{node_name}': {exc}")
+                    self._send_json(500, {"ok": False, "error": "internal server error"})
+                    return
 
                 summary = merge_all(cfg, _locked=True)
             log_msg(f"Received node '{node_name}' ({len(parsed_proxies)} proxies) -> merged total {summary['total_proxies']} proxies from {summary['total_nodes']} nodes")
@@ -5826,7 +6169,10 @@ function ok() {{
             if not path.startswith("/api/node/"):
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
+            if not self._guard_rate_limit():
+                return
             if not self._check_push_auth(cfg):
+                self._on_auth_fail()
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
             node_name = path[len("/api/node/"):].strip("/")
@@ -5859,6 +6205,8 @@ def cmd_serve() -> int:
     scheme = "http"
     if cert and key and os.path.isfile(cert) and os.path.isfile(key):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        if hasattr(ssl, "TLSVersion"):
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=cert, keyfile=key)
         httpd.tls_context = ctx
         scheme = "https"
@@ -5909,8 +6257,18 @@ WorkingDirectory=$HUB_DIR
 ExecStart=$py_bin $HUB_SCRIPT serve
 Restart=on-failure
 RestartSec=3
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=true
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 TasksMax=64
 MemoryMax=128M
 
@@ -5939,7 +6297,7 @@ EOF
 push_node_yaml() { # push_node_yaml [auto|manual]
     local mode=${1:-manual}
     if [ ! -f "$SYNC_ENV" ]; then
-        [ "$mode" = manual ] && yellow "尚未配置多节点同步目标, 请先通过菜单 32 或 q sync setup 绑定汇总中心 VPS"
+        [ "$mode" = manual ] && yellow "尚未配置多节点同步目标, 请先通过菜单 33 或 q sync setup 绑定汇总中心 VPS"
         return 1
     fi
     # 安全读取 sync.env, 绝不 source 执行
@@ -6005,7 +6363,7 @@ push_node_yaml() { # push_node_yaml [auto|manual]
     [ "${HUB_TLS_INSECURE:-0}" = 1 ] && curl_extra+=(-k)
     local endpoint="${HUB_URL%/}/api/push/${NODE_NAME}"
     # 通过 600 权限临时 curlrc 传递 Bearer Token, 防止令牌暴露在 ps 进程列表中
-    hdr_rc=$(mktemp)
+    hdr_rc=$(umask 077; mktemp)
     chmod 600 "$hdr_rc"
     printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: text/yaml; charset=utf-8"\n' "$HUB_TOKEN" >"$hdr_rc"
     for n in 1 2 3; do
@@ -6147,7 +6505,7 @@ join_hub_auto() { # join_hub_auto HUB_URL HUB_TOKEN [NODE_NAME]
         red "无法连接汇总中心 ${hub_url}/health ! 请先确认汇总中心云安全组已放行对应端口且 q-plus-hub 服务运行正常。"
         return 1
     fi
-    pre_rc=$(mktemp); chmod 600 "$pre_rc"
+    pre_rc=$(umask 077; mktemp); chmod 600 "$pre_rc"
     printf 'header = "Authorization: Bearer %s"\n' "$hub_tok" >"$pre_rc"
     pre_code=$(curl -sS -m 5 -K "$pre_rc" -o /dev/null -w '%{http_code}' "${hub_url}/api/nodes" 2>/dev/null || echo 000)
     rm -f "$pre_rc"
@@ -6274,7 +6632,7 @@ init_hub() { # init_hub [interactive|auto]
     [ -n "${sub_tok:-}" ]  || sub_tok=$(rand_alnum 32)
 
     local hub_tmp
-    hub_tmp=$(mktemp "$HUB_DIR/.hub-env.XXXXXX") || return 1
+    hub_tmp=$(umask 077; mktemp "$HUB_DIR/.hub-env.XXXXXX") || return 1
     chmod 600 "$hub_tmp"
     cat >"$hub_tmp" <<EOF
 HUB_BIND=$hub_bind
@@ -6452,7 +6810,7 @@ for item, st, ms, host, port in results:
 if dead:
     print("")
     print(f"  \033[1;33m⚠ 检测到 {len(dead)} 台节点 TCP 探活超时 ({', '.join(dead)}): 若为已下线/换 IP 残留的僵尸节点,\033[0m")
-    print("  \033[1;33m  请进入菜单 32 -> 3 移除失效节点 (或检查对应 VPS 安全组 TCP 端口是否放行)!\033[0m")
+    print("  \033[1;33m  请进入菜单 33 -> 3 移除失效节点 (或检查对应 VPS 安全组 TCP 端口是否放行)!\033[0m")
 PY_PROBE
 
     local hub_port sub_tok tls_cert tls_key scheme=http ip
@@ -6471,7 +6829,7 @@ PY_PROBE
 }
 
 hub_show_qr() {
-    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 32 中选 1 初始化)"; return 1; }
+    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 33 中选 1 初始化)"; return 1; }
     if ! command -v qrencode >/dev/null 2>&1; then
         pkg_install qrencode || { yellow "未能安装 qrencode, 请直接在手机浏览器打开导入页链接"; return 1; }
     fi
@@ -6497,7 +6855,7 @@ hub_show_qr() {
 }
 
 hub_show_info() {
-    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 32 中选 1 初始化)"; return 1; }
+    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 33 中选 1 初始化)"; return 1; }
     local hub_port push_tok sub_tok rule_prof tls_cert tls_key scheme=http ip sub_name sub_title v2_url v2_url_enc v2_deep
     hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
     push_tok=$(env_get "$HUB_ENV" HUB_PUSH_TOKEN "")
@@ -6950,7 +7308,7 @@ run_doctor() {
                 if [ "$rl" = "0" ] && [ "$opt" = "true" ]; then
                     doc_ok "AdGuardHome DNS 已优化 (ratelimit=0, optimistic_cache=true, mode=$um)"
                 else
-                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 20 可自动应用调优)"
+                    doc_warn "AdGuardHome DNS 未充分优化 (ratelimit=$rl, optimistic=$opt, mode=$um; 运行菜单 21 可自动应用调优)"
                 fi
             elif [ "$AGH_CODE" != 200 ]; then
                 doc_warn "AdGuardHome API /dns_info 查询失败 (HTTP $AGH_CODE, 请检查 $(agh_curlrc_path))"
@@ -6993,7 +7351,7 @@ run_doctor() {
             if [ -n "$mtd" ]; then
                 doc_ok "Reality 防重放时间窗已启用 (max_time_difference=${mtd})"
             else
-                doc_warn "Reality 未启用 max_time_difference 防重放校验 (运行菜单 7 切换域名或重新生成配置即可补齐)"
+                doc_warn "Reality 未启用 max_time_difference 防重放校验 (运行 sudo q harden 或菜单 7 即可自动补齐)"
             fi
             local doc_priv doc_pub_real doc_pub_yml
             doc_priv=$(jq -r '.inbounds[] | select(.tag=="vless-reality") | .tls.reality.private_key // empty' "$CONF_DIR/inbounds.json")
@@ -7059,7 +7417,7 @@ run_doctor() {
     if command -v vnstat >/dev/null 2>&1; then
         doc_ok "已安装 vnStat 独立网卡流量监控 (运行 sudo q traffic 或 vnstat -d 查看日/月统计)"
     else
-        doc_warn "未安装 vnStat 独立网卡流量监控 (建议通过菜单 33 安装, 并开启 VPS 厂商 50%/70%/90% 流量告警)"
+        doc_warn "未安装 vnStat 独立网卡流量监控 (建议通过菜单 34 安装, 并开启 VPS 厂商 50%/70%/90% 流量告警)"
     fi
 
     if [ -f "$HUB_ENV" ]; then
@@ -7097,6 +7455,88 @@ run_doctor() {
         if [ "$sm" != local ]; then
             doc_ok "已开启节点自动同步 (模式: ${sm}, 标识: ${sn}, 变更时自动推送 YAML)"
         fi
+    fi
+
+    # 6. 主机与凭据安全基线审计
+    echo
+    ui_sec "6. 主机与凭据安全基线审计"
+    local loose_items=() _d _p _m
+    for _d in "$CONF_DIR" "$HUB_DIR" "$HUB_NODES_DIR" "$BACKUP_DIR"; do
+        [ -d "$_d" ] || continue
+        _m=$(stat -c '%a' "$_d" 2>/dev/null || echo "")
+        [ "$_m" = "700" ] || loose_items+=("${_d}(${_m:-?})")
+    done
+    for _p in "$CONF_DIR/inbounds.json" "$WORK_DIR/private.key" "$STATE" \
+              "$URL_FILE" "$SUB_FILE" "$CLASH_FILE" "$SYNC_ENV" \
+              "$TP_ENV" "$TP_URL_FILE" "$AGH_CURLRC" "$AGH_ENV" "$AGH_DIR/AdGuardHome.yaml" \
+              "$HUB_ENV" "$HUB_MERGED_YAML" "$HUB_DIR/merged.b64" "$HUB_DIR/node-tokens.env"; do
+        [ -f "$_p" ] || continue
+        _m=$(stat -c '%a' "$_p" 2>/dev/null || echo "")
+        if [ "$_m" != "600" ] && [ "$_m" != "400" ]; then
+            loose_items+=("${_p}(${_m:-?})")
+        fi
+    done
+    if [ "${#loose_items[@]}" -eq 0 ]; then
+        doc_ok "敏感目录与凭据文件权限合规 (目录 700 / 私钥与凭据 600)"
+    else
+        doc_warn "检测到 ${#loose_items[@]} 处敏感路径权限过宽: ${loose_items[*]:0:4} (运行 sudo q harden 一键收紧)"
+    fi
+
+    local syn_c redir_c rpf_c
+    syn_c=$(cat /proc/sys/net/ipv4/tcp_syncookies 2>/dev/null || echo 0)
+    redir_c=$(cat /proc/sys/net/ipv4/conf/all/accept_redirects 2>/dev/null || echo 1)
+    rpf_c=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)
+    if [ "$syn_c" = "1" ] && [ "$redir_c" = "0" ] && [ "${rpf_c:-0}" -ge 1 ]; then
+        doc_ok "内核网络安全加固已生效 (tcp_syncookies=1, accept_redirects=0, rp_filter=${rpf_c})"
+    else
+        doc_warn "内核网络安全参数未加固 (syncookies=${syn_c}, accept_redirects=${redir_c}, rp_filter=${rpf_c}; 运行 sudo q harden 或 q bbr 应用)"
+    fi
+
+    local ssh_pw="" ssh_root="" f2b_on=0 sshd_dump=""
+    if svc_is_active fail2ban || svc_is_active sshguard; then
+        f2b_on=1
+    fi
+    if command -v sshd >/dev/null 2>&1; then
+        sshd_dump=$(sshd -T 2>/dev/null || true)
+    fi
+    if [ -n "$sshd_dump" ]; then
+        ssh_pw=$(awk '/^passwordauthentication[[:space:]]+/{print tolower($2); exit}' <<<"$sshd_dump")
+        ssh_root=$(awk '/^permitrootlogin[[:space:]]+/{print tolower($2); exit}' <<<"$sshd_dump")
+    elif [ -r /etc/ssh/sshd_config ]; then
+        ssh_pw=$(awk 'BEGIN{IGNORECASE=1} /^[[:space:]]*PasswordAuthentication[[:space:]]+/{print tolower($2); exit}' \
+            /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null || true)
+        ssh_root=$(awk 'BEGIN{IGNORECASE=1} /^[[:space:]]*PermitRootLogin[[:space:]]+/{print tolower($2); exit}' \
+            /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null || true)
+    fi
+    if [ "$ssh_pw" = "no" ]; then
+        if [ "$f2b_on" -eq 1 ]; then
+            doc_ok "SSH 已禁用密码登录 (仅密钥认证 + Fail2ban/sshguard 运行中)"
+        else
+            doc_ok "SSH 已禁用密码登录 (仅密钥认证)"
+        fi
+    elif [ "$f2b_on" -eq 1 ]; then
+        doc_ok "SSH 防爆破保护已启用 (fail2ban/sshguard 运行中, PermitRootLogin=${ssh_root:-默认})"
+    else
+        doc_warn "SSH 允许密码登录且未运行 fail2ban/sshguard (建议运行 sudo q harden 安装 Fail2ban 或改用 SSH 密钥)"
+    fi
+
+    if [ -f "$HUB_ENV" ]; then
+        local _hb _hc _hk
+        _hb=$(env_get "$HUB_ENV" HUB_BIND 0.0.0.0)
+        _hc=$(env_get "$HUB_ENV" HUB_TLS_CERT "")
+        _hk=$(env_get "$HUB_ENV" HUB_TLS_KEY "")
+        case $_hb in
+            127.*|"::1"|"[::1]"|"localhost")
+                doc_ok "Q-PLUS Hub 仅监听本机回环 (${_hb}), 由反代提供 HTTPS 加密"
+                ;;
+            *)
+                if [ -n "$_hc" ] && [ -n "$_hk" ] && [ -f "$_hc" ] && [ -f "$_hk" ]; then
+                    doc_ok "Q-PLUS Hub 已启用内置 TLS 加密传输 (TLSv1.2+)"
+                else
+                    doc_warn "Q-PLUS Hub 公网监听明文 HTTP (${_hb}), 建议配置 Caddy/Nginx 反代 HTTPS 或在 hub.env 填写 HUB_TLS_CERT/HUB_TLS_KEY"
+                fi
+                ;;
+        esac
     fi
 
     echo
@@ -7243,7 +7683,7 @@ show_traffic_audit() {
             printf '%s\n' "$vn_m" | sed 's/^/  /'
         fi
     else
-        yellow "  未安装 vnStat (可在菜单 33 中一键安装, 实现独立于代理软件的日/月网卡流量监控)"
+        yellow "  未安装 vnStat (可在菜单 34 中一键安装, 实现独立于代理软件的日/月网卡流量监控)"
     fi
 
     echo
@@ -7536,13 +7976,9 @@ do_restore() {
     fi
 
     # 恢复后重新加固属主与敏感文件权限
-    [ -d "$CONF_DIR" ] && { chown -R root:root "$WORK_DIR" 2>/dev/null || true; chmod 700 "$CONF_DIR" 2>/dev/null || true; }
-    for p in "$CONF_DIR/inbounds.json" "$WORK_DIR/private.key" "$URL_FILE" "$SUB_FILE" "$CLASH_FILE" "$SYNC_ENV" \
-             "$TP_ENV" "$TP_URL_FILE" "$AGH_CURLRC" "$AGH_ENV" "$AGH_DIR/AdGuardHome.yaml" \
-             "$HUB_ENV" "$HUB_MERGED_YAML"; do
-        [ -f "$p" ] && { chown root:root "$p" 2>/dev/null || true; chmod 600 "$p" 2>/dev/null || true; }
-    done
-    [ -d "$HUB_DIR" ] && { chown -R root:root "$HUB_DIR" 2>/dev/null || true; chmod 700 "$HUB_DIR" "$HUB_NODES_DIR" 2>/dev/null || true; }
+    [ -d "$CONF_DIR" ] && { chown -R root:root "$WORK_DIR" 2>/dev/null || true; }
+    [ -d "$HUB_DIR" ] && { chown -R root:root "$HUB_DIR" 2>/dev/null || true; }
+    harden_file_perms quiet
 
     local open_list=()
     if [ -x "$SB_BIN" ]; then
@@ -7862,7 +8298,7 @@ reset_credentials() {
     fi
 
     (umask 077; cp -p "$f" "$f.bak") || { red "备份 $f 失败"; return 1; }
-    tmp=$(mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
+    tmp=$(umask 077; mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
     if ! jq --arg u "$uuid" --arg hp2 "$hy2_pass" --arg tp2 "$tuic_pass" --arg sid "$short_id" --arg pk "$private_key" '
         (.inbounds[] | select(.tag=="vless-reality")) |= (.users[0].uuid = $u | .tls.reality.private_key = $pk | .tls.reality.short_id = [$sid]) |
         (.inbounds[] | select(.tag=="hysteria2"))     |= (.users[0].password = $hp2) |
@@ -7959,7 +8395,7 @@ reset_ports() {
     esac
 
     (umask 077; cp -p "$f" "$f.bak") || { red "备份 $f 失败"; return 1; }
-    tmp=$(mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
+    tmp=$(umask 077; mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
     if ! jq --argjson v "$vp" --argjson h "$hp" --argjson t "$tp" '
         (.inbounds[] | select(.tag=="vless-reality")) |= (.listen_port = $v) |
         (.inbounds[] | select(.tag=="hysteria2"))     |= (.listen_port = $h) |
@@ -8130,38 +8566,38 @@ main_menu() {
         ui_row2 8  "安全分流策略 (防 BT / 防 SSRF)" ""
 
         echo
-        ui_sec "系统安全与网络优化" "${PKG_MGR} · BBR / UDP / 补丁"
+        ui_sec "系统安全与网络优化" "${PKG_MGR} · BBR / UDP / 安全加固 / 补丁"
         ui_row2 9  "开启系统自动打补丁 (自动重启)" ""  10 "立即升级系统软件" ""
         ui_row2 11 "扫描系统漏洞 / 安全更新" ""        12 "自动配置 Swap 交换空间 (≤2G)" ""
-        ui_row2 13 "开启 BBR + QUIC/UDP 缓冲区加速" ""
+        ui_row2 13 "开启 BBR + QUIC/UDP 缓冲区加速" "" 14 "一键安全加固 (权限/内核/SSH防爆破)" "accent"
 
         echo
         ui_sec "软件与脚本更新" "每日北京时间 07:30 (与补丁错峰)"
-        ui_row2 14 "开启/修改每日自动更新 (按组件)" "" 15 "关闭每日自动更新" ""
-        ui_row2 16 "立即更新 sing-box 内核" ""         17 "立即更新 AdGuardHome" ""
-        ui_row2 18 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
+        ui_row2 15 "开启/修改每日自动更新 (按组件)" "" 16 "关闭每日自动更新" ""
+        ui_row2 17 "立即更新 sing-box 内核" ""         18 "立即更新 AdGuardHome" ""
+        ui_row2 19 "更新 Q-PLUS 脚本 (GitHub 最新)" ""
 
         echo
         ui_sec "去广告 DNS" "AdGuardHome · 并行 DoH / 乐观缓存"
-        ui_row2 19 "安装并接入 sing-box" ""            20 "订阅 / 校验规则 (切换模式)" ""
-        ui_row2 21 "卸载 AdGuardHome" "danger"
+        ui_row2 20 "安装并接入 sing-box" ""            21 "订阅 / 校验规则 (切换模式)" ""
+        ui_row2 22 "卸载 AdGuardHome" "danger"
 
         echo
         ui_sec "Telegram 代理" "Teleproxy Docker · Fake-TLS + 随机填充"
-        ui_row2 22 "部署 Teleproxy" ""                 23 "开启/管理 Teleproxy 自动更新" ""
-        ui_row2 24 "查看连接链接与二维码" ""           25 "立即更新 Teleproxy 镜像" ""
-        ui_row2 26 "卸载 Teleproxy" "danger"
+        ui_row2 23 "部署 Teleproxy" ""                 24 "开启/管理 Teleproxy 自动更新" ""
+        ui_row2 25 "查看连接链接与二维码" ""           26 "立即更新 Teleproxy 镜像" ""
+        ui_row2 27 "卸载 Teleproxy" "danger"
 
         echo
         ui_sec "诊断、多机汇总与退出"
-        ui_row2 27 "查看需开放的端口与协议" ""           28 "配置备份与恢复" ""
-        ui_row2 29 "删除备份与清理缓存" ""               30 "查看运行与更新日志" ""
-        ui_row2 31 "一键健康与安全诊断 (doctor)" "accent" 32 "多 VPS 节点同步与 YAML 汇总" "accent"
-        ui_row2 33 "网卡流量与 Reality 防偷跑审计" "accent" 0  "退出面板" "muted"
+        ui_row2 28 "查看需开放的端口与协议" ""           29 "配置备份与恢复" ""
+        ui_row2 30 "删除备份与清理缓存" ""               31 "查看运行与更新日志" ""
+        ui_row2 32 "一键健康与安全诊断 (doctor)" "accent" 33 "多 VPS 节点同步与 YAML 汇总" "accent"
+        ui_row2 34 "网卡流量与 Reality 防偷跑审计" "accent" 0  "退出面板" "muted"
 
         ui_hr light
-        printf " ${C_DIM}快捷命令: q auto │ q hub-auto │ q doctor │ q traffic │ q sni │ q hub │ q version${C_RST}\n"
-        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-33]: ")" choice || exit 0
+        printf " ${C_DIM}快捷命令: q auto │ q doctor │ q harden │ q traffic │ q sni │ q hub │ q version${C_RST}\n"
+        read -rp "$(printf " ${C_CYAN}▸${C_RST} 请输入编号 [0-34]: ")" choice || exit 0
         echo
         case $choice in
             1)  quick_deploy_all; pause ;;
@@ -8177,26 +8613,27 @@ main_menu() {
             11) scan_vuln; pause ;;
             12) setup_swap; pause ;;
             13) optimize_network; pause ;;
-            14) enable_sw_autoupdate; pause ;;
-            15) disable_sw_autoupdate; pause ;;
-            16) update_singbox_now; pause ;;
-            17) update_agh_now; pause ;;
-            18) update_self; pause ;;
-            19) setup_agh; pause ;;
-            20) agh_rules_menu; pause ;;
-            21) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
-            22) install_teleproxy; pause ;;
-            23) manage_teleproxy_autoupdate; pause ;;
-            24) show_teleproxy_link; pause ;;
-            25) update_teleproxy_now; pause ;;
-            26) uninstall_teleproxy; pause ;;
-            27) show_required_ports; pause ;;
-            28) backup_menu; pause ;;
-            29) cleanup_menu; pause ;;
-            30) view_logs ;;
-            31) run_doctor; pause ;;
-            32) hub_sync_menu ;;
-            33) traffic_audit_menu ;;
+            14) harden_system; pause ;;
+            15) enable_sw_autoupdate; pause ;;
+            16) disable_sw_autoupdate; pause ;;
+            17) update_singbox_now; pause ;;
+            18) update_agh_now; pause ;;
+            19) update_self; pause ;;
+            20) setup_agh; pause ;;
+            21) agh_rules_menu; pause ;;
+            22) ask_yn "确认卸载 AdGuardHome (删除其全部配置)? [y/N]" n && uninstall_agh; pause ;;
+            23) install_teleproxy; pause ;;
+            24) manage_teleproxy_autoupdate; pause ;;
+            25) show_teleproxy_link; pause ;;
+            26) update_teleproxy_now; pause ;;
+            27) uninstall_teleproxy; pause ;;
+            28) show_required_ports; pause ;;
+            29) backup_menu; pause ;;
+            30) cleanup_menu; pause ;;
+            31) view_logs ;;
+            32) run_doctor; pause ;;
+            33) hub_sync_menu ;;
+            34) traffic_audit_menu ;;
             0)  exit 0 ;;
             *)  red "无效选择"; sleep 1 ;;
         esac
@@ -8249,7 +8686,7 @@ setup_shortcut() {
 
 print_cli_usage() {
     echo "Q-PLUS v${SCRIPT_VERSION}"
-    echo "用法: q [menu|version|changelog|diff|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|traffic|sni|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"
+    echo "用法: q [menu|version|changelog|diff|auto|hub-auto|join <URL> <TOKEN> [NAME]|status|doctor|harden|traffic|sni|hub|sync|push|agh-lock|update|restart|ports|links|sub|bbr|backup|clean|refresh-helpers]"
 }
 
 # 参数预检: --help / --version / changelog / diff 或非法子命令直接返回, 不触发 sudo 提权 / 快捷命令覆盖 / 定时器迁移
@@ -8270,7 +8707,7 @@ case "${1:-menu}" in
         show_script_diff
         exit 0
         ;;
-    menu|""|auto|hub-auto|join|agh-lock|refresh-helpers|status|doctor|traffic|sni|restart|ports|bbr|sub|push|sync|hub|update|backup|clean|links)
+    menu|""|auto|hub-auto|join|agh-lock|refresh-helpers|status|doctor|harden|traffic|sni|restart|ports|bbr|sub|push|sync|hub|update|backup|clean|links)
         ;;
     *)
         print_cli_usage >&2
@@ -8294,9 +8731,10 @@ case "${1:-menu}" in
     hub-auto) quick_deploy_all hub ;;
     join)     join_hub_auto "${2:-}" "${3:-}" "${4:-}" ;;
     agh-lock) agh_lock_local ;;
-    refresh-helpers) ensure_helpers ;;
+    refresh-helpers) ensure_helpers; harden_file_perms quiet ;;
     status)   show_status ;;
     doctor)   run_doctor ;;
+    harden)   harden_system "${2:-}" ;;
     traffic)  show_traffic_audit ;;
     sni)      change_reality_sni ;;
     restart)  restart_all_services ;;
