@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.8 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.9 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.8"
+SCRIPT_VERSION="1.0.9"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,12 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.9 (2026-12-31) ===
+- 修复多台 VPS (3 机以上) 执行 sudo q hub qr 时因节点文本超 1600 字节不生成 v2rayNG 扫码二维码的问题:
+  * HTTP 模式下节点较多时自动按单条节点拆分生成紧凑高清二维码 (每条 ~260 字节, 适配任意终端宽度, v2rayNG 点「+ -> 扫描二维码」秒识别)
+  * 新增 sudo q hub v2ray 快捷命令: 一键输出全部 v2rayNG 兼容节点明文链接, 直接复制回 v2rayNG「从剪贴板导入」即可秒导全部节点
+  * 同步校准 /import/<TOKEN> 与终端文案为 v2rayNG 最新官方中文界面名称:「订阅分组 -> + -> 允许不安全的 HTTP 地址」
+
 === v1.0.8 (2026-12-31) ===
 - 彻底修复 v2rayNG 在 HTTP 汇总中心下扫码、一键导入或剪贴板导入无法识别的问题:
   * 根因: v2rayNG 源码 Utils.isValidSubUrl() 默认硬拦截所有公网 http:// 订阅地址，导致直接传 http://.../sub/TOKEN 给 v2rayNG 一键导入/扫码/剪贴板导入必定失败
@@ -5934,9 +5940,9 @@ def make_handler(cfg_ref: dict):
                 )
                 http_tip_html = (
                     '<div class="tip">'
-                    '<strong>提示：</strong>当前汇总中心为 HTTP 协议，新版 v2rayNG 会自动拦截公网 HTTP 订阅一键导入。'
-                    '直接点上方<strong>绿色按钮</strong>即可一键导入全部 VLESS / Hysteria2 节点（若在微信/QQ 内打开请点右上角用系统浏览器打开，或点「一键复制全部节点链接」回 v2rayNG 从剪贴板导入）。'
-                    '如需在 v2rayNG 中自动更新 HTTP 订阅，请在 v2rayNG 左上角菜单 → 订阅分组设置 → + → 粘贴下方订阅地址 → 打开「允许不安全的 URL」→ 保存并更新订阅。'
+                    '<strong>提示：</strong>当前汇总中心为 HTTP 协议，v2rayNG 默认拦截公网 HTTP 订阅一键导入。'
+                    '请直接点上方<strong>绿色按钮</strong>一键导入全部 VLESS / Hysteria2 节点（若在微信/QQ 内打开请点右上角用系统浏览器打开，或点「一键复制全部节点链接」回 v2rayNG 点 + → 从剪贴板导入）。'
+                    '如需在 v2rayNG 中自动更新 HTTP 订阅，请在 v2rayNG 左上角菜单 → <strong>订阅分组</strong> → + → 粘贴下方订阅地址 → 打开<strong>「允许不安全的 HTTP 地址」</strong>→ 保存后点右上角更新订阅。'
                     '</div>'
                 )
 
@@ -6865,13 +6871,39 @@ PY_PROBE
     echo "  手机浏览器一键导入页 (v2rayNG):    ${scheme}://${ip}:${hub_port}/import/${sub_tok}"
 }
 
+hub_show_v2ray() {
+    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 33 中选 1 初始化)"; return 1; }
+    [ -f "$HUB_DIR/merged.b64" ] || hub_merge_now quiet || true
+    local v2_uris v2_cnt
+    v2_uris=$(python3 -c '
+import base64, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(0)
+raw = base64.b64decode(p.read_text(encoding="utf-8", errors="replace").strip() or b"").decode("utf-8", errors="replace")
+ok = ("vless://", "hysteria2://", "hy2://", "trojan://", "ss://", "vmess://", "wireguard://")
+lines = [l.strip() for l in raw.splitlines() if l.strip().lower().startswith(ok)]
+print("\n".join(lines))
+' "$HUB_DIR/merged.b64" 2>/dev/null || true)
+    v2_cnt=$(printf '%s\n' "$v2_uris" | awk 'NF{c++} END{print c+0}')
+    if [ -z "$v2_uris" ] || [ "$v2_cnt" -eq 0 ]; then
+        yellow "当前未检测到可导出的 v2rayNG 兼容节点, 请先执行 sudo q hub update"
+        return 1
+    fi
+    ui_banner "Q-PLUS Hub  ·  v2rayNG 全部兼容节点链接 (${v2_cnt} 条)" "整段复制 -> v2rayNG 点 + -> 从剪贴板导入"
+    echo
+    printf '%s\n' "$v2_uris"
+    echo
+    printf "  ${C_DIM}提示: 整段复制上方 ${v2_cnt} 行链接 -> 打开 v2rayNG -> 右上角 + -> 「从剪贴板导入」即可一次性导入全部节点 (免 HTTPS)。${C_RST}\n"
+}
+
 hub_show_qr() {
     [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 33 中选 1 初始化)"; return 1; }
     if ! command -v qrencode >/dev/null 2>&1; then
         pkg_install qrencode || { yellow "未能安装 qrencode, 请直接在手机浏览器打开导入页链接"; return 1; }
     fi
     [ -f "$HUB_DIR/merged.b64" ] || hub_merge_now quiet || true
-    local hub_port sub_tok tls_cert tls_key scheme=http ip import_url v2_url v2_uris v2_cnt
+    local hub_port sub_tok tls_cert tls_key scheme=http ip import_url v2_url v2_uris v2_cnt line label
     hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
     sub_tok=$(env_get "$HUB_ENV" HUB_SUB_TOKEN "")
     tls_cert=$(env_get "$HUB_ENV" HUB_TLS_CERT "")
@@ -6883,7 +6915,8 @@ hub_show_qr() {
 
     ui_banner "Q-PLUS Hub  ·  手机扫码一键导入 (v2rayNG / Clash)" "支持系统相机扫码与 v2rayNG 直接扫码"
     echo
-    green "=== 1. 手机系统相机 / 浏览器扫码 -> 点绿色按钮一键导入到 v2rayNG / Clash / Shadowrocket ==="
+    green "=== 1. 手机【系统相机 / 浏览器】扫码 -> 打开页面点绿色按钮一键导入全部节点 ==="
+    yellow "  ⚠ 注意: 第 1 个码请用手机系统相机或浏览器扫 (不要用 v2rayNG 直接扫此码!)"
     echo "  ${import_url}"
     qrencode -t ANSIUTF8 -m 1 "$import_url" 2>/dev/null || qrencode -t UTF8 "$import_url" 2>/dev/null || true
     echo
@@ -6903,13 +6936,21 @@ lines = [l.strip() for l in raw.splitlines() if l.strip().lower().startswith(ok)
 print("\n".join(lines))
 ' "$HUB_DIR/merged.b64" 2>/dev/null || true)
         v2_cnt=$(printf '%s\n' "$v2_uris" | awk 'NF{c++} END{print c+0}')
-        if [ -n "$v2_uris" ] && [ "${#v2_uris}" -le 1600 ]; then
+        if [ -n "$v2_uris" ] && [ "${#v2_uris}" -le 700 ]; then
             green "=== 2. v2rayNG App 内「+ → 扫描二维码」直接导入全部 ${v2_cnt} 条节点 (HTTP 专用, 免 HTTPS) ==="
-            printf "  ${C_DIM}(因 v2rayNG 拦截公网 http:// 订阅扫码，此码已直接编码全部 VLESS / Hysteria2 节点链接)${C_RST}\n"
             qrencode -t ANSIUTF8 -m 1 "$v2_uris" 2>/dev/null || qrencode -t UTF8 "$v2_uris" 2>/dev/null || true
+        elif [ -n "$v2_uris" ]; then
+            green "=== 2. v2rayNG App 内「+ → 扫描二维码」逐节点高清直扫 (共 ${v2_cnt} 条, 免 HTTPS) ==="
+            printf "  ${C_DIM}(如需一次性导入全部 ${v2_cnt} 条节点, 可用系统浏览器扫第 1 个码点绿色按钮, 或运行 sudo q hub v2ray 复制全部链接从剪贴板导入)${C_RST}\n"
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                label=${line##*#}
+                echo
+                skyblue "--- ${label} ---"
+                qrencode -t ANSIUTF8 -m 1 "$line" 2>/dev/null || qrencode -t UTF8 "$line" 2>/dev/null || true
+            done <<<"$v2_uris"
         else
-            yellow "=== 2. 节点较多 (${v2_cnt} 条, 超过单个二维码清晰容量) ==="
-            echo "  请用手机系统相机 / 浏览器扫描上方【第 1 个二维码】，打开页面后直接点绿色按钮即可一键导入全部节点到 v2rayNG！"
+            yellow "当前未找到可生成二维码的 v2rayNG 节点, 请先执行 sudo q hub update"
         fi
     fi
 }
@@ -6951,7 +6992,7 @@ hub_show_info() {
     echo "  [v2rayNG / v2rayN 专用 Base64 订阅地址]:"
     echo "  ${v2_url}"
     if [ "$scheme" = http ]; then
-        printf "  ${C_YELLOW}v2rayNG 提示: HTTP 协议下 v2rayNG 默认拦截直接扫/粘贴 HTTP 订阅; 请用手机浏览器打开上方 /import/ 页点绿色按钮一键导入，或运行 sudo q hub qr 用 v2rayNG 扫第 2 个节点码; 若需 HTTP 自动更新订阅请在 v2rayNG「订阅分组设置」开启「允许不安全的 URL」。${C_RST}\n"
+        printf "  ${C_YELLOW}v2rayNG 提示: HTTP 协议下 v2rayNG 默认拦截公网 HTTP 订阅; 推荐手机浏览器打开上方 /import/ 页点绿色按钮一键导入，或运行 sudo q hub v2ray 复制节点回 v2rayNG「从剪贴板导入」; 如需 HTTP 自动更新订阅请在 v2rayNG 左上角「订阅分组 -> +」打开「允许不安全的 HTTP 地址」。${C_RST}\n"
     elif [ -n "$v2_deep" ]; then
         echo
         echo "  [v2rayNG HTTPS 订阅一键导入深链]:"
@@ -8840,11 +8881,12 @@ case "${1:-menu}" in
             update|refresh) hub_sync_and_update_all ;;
             info)      hub_show_info ;;
             qr)        hub_show_qr ;;
+            v2ray)     hub_show_v2ray ;;
             nodes)     hub_manage_nodes ;;
             rules)     hub_switch_rules ;;
             rotate)    hub_rotate_tokens ;;
             uninstall) uninstall_hub ;;
-            *)         echo "用法: q hub [menu|auto|init|info|qr|merge|update|nodes|rules|rotate|uninstall]" >&2; exit 2 ;;
+            *)         echo "用法: q hub [menu|auto|init|info|qr|v2ray|merge|update|nodes|rules|rotate|uninstall]" >&2; exit 2 ;;
         esac
         ;;
     update)

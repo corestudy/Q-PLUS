@@ -1,4 +1,4 @@
-# Q-PLUS (`v1.0.8`)
+# Q-PLUS (`v1.0.9`)
 
 > 跨发行版 Linux VPS 一键代理、多机节点 YAML 自动汇总与安全运维管理脚本（`sing-box` / `AdGuardHome` / `Teleproxy` / `Multi-VPS Hub`）
 
@@ -89,7 +89,8 @@ sudo curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.s
 | `sudo q hub auto` / `sudo q hub init --auto` | 零交互在本机快速部署并启动 `q-plus-hub` 汇总中心（默认端口 `18888`，规则集 `meta-mrs`） |
 | `sudo q hub init` | 交互式配置汇总中心（自定义端口、规则集、是否合并本机节点） |
 | `sudo q hub info` | 查看客户端一键订阅 URL（含 v2rayNG 专用地址、手机一键导入页与深链）、其他 VPS 一键加入命令及服务状态 |
-| `sudo q hub qr` | 在终端生成手机扫码一键导入二维码（第 1 码供手机相机/浏览器打开导入页；第 2 码供 v2rayNG 内「+ → 扫描二维码」直扫，HTTP 模式下自动编码全部 VLESS/Hysteria2 节点免 HTTPS 拦截） |
+| `sudo q hub qr` | 在终端生成手机扫码一键导入二维码（第 1 码供手机相机/浏览器打开导入页；第 2 码供 v2rayNG 内「+ → 扫描二维码」直扫，HTTP 模式下自动按单节点输出高清二维码免 HTTPS 拦截） |
+| `sudo q hub v2ray` | 直接输出汇总中心全部 v2rayNG 兼容节点链接（VLESS / Hysteria2），整段复制回 v2rayNG「+ → 从剪贴板导入」即可一键导入全部节点 |
 | `sudo q hub update` | **一键汇总所有 YAML 并更新订阅**（刷新本机最新 YAML + 清理旧副本 + 热更新引擎并合并全部 `nodes/*.yaml` + 探活标出超时僵尸节点 + 重启服务刷新 ETag；对应菜单 `33 -> 4`） |
 | `sudo q hub merge` | 立即重新合并所有节点 YAML 生成 `/etc/q-plus-hub/merged.yaml`（若引擎更新会自动热重启服务） |
 | `sudo q hub nodes` | 查看已收录的远端 VPS 节点列表、来源 IP、更新时间，并支持删除下线节点 |
