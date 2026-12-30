@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.7 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.8 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.7"
+SCRIPT_VERSION="1.0.8"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,13 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.8 (2026-12-31) ===
+- 彻底修复 v2rayNG 在 HTTP 汇总中心下扫码、一键导入或剪贴板导入无法识别的问题:
+  * 根因: v2rayNG 源码 Utils.isValidSubUrl() 默认硬拦截所有公网 http:// 订阅地址，导致直接传 http://.../sub/TOKEN 给 v2rayNG 一键导入/扫码/剪贴板导入必定失败
+  * 升级 /import/<TOKEN> 手机一键导入页: HTTP 模式下主按钮改用双重 URL 编码标准 Base64 节点直传 (v2rayng://install-config?url=...)，无需 HTTPS 即可一键唤起 v2rayNG 导入全部 VLESS/Hysteria2 节点；新增「一键复制全部节点链接」按钮兜底微信/内置浏览器，并附 HTTP 订阅开启「允许不安全的 URL」操作指引
+  * 升级 sudo q hub qr 终端二维码: HTTP 模式下第 2 个二维码改为直接编码 v2rayNG 兼容节点 URI (VLESS/Hysteria2)，在 v2rayNG 内点「+ -> 扫描二维码」即可秒识别导入全部节点
+  * 扩展 /sub/<TOKEN> User-Agent 识别规则新增 Dalvik/OkHttp，兼容老版本 v2rayNG 默认请求头
+
 === v1.0.7 (2026-12-31) ===
 - 全栈纵深安全加固 (不影响任何日常代理速度、IPv6 与多设备体验):
   * 汇总中心 (q-plus-hub.py) 新增防爆破速率限制: 单 IP 5 分钟内认证失败 >=10 次自动限流封禁 10 分钟 (返回 HTTP 429 + Retry-After), 认证成功自动清零
@@ -2450,7 +2457,7 @@ change_reality_sni() {
     select_best_sni interactive
     [ "$REALITY_SNI" = "$cur_sni" ] && { yellow "伪装域名未变化"; return 0; }
     (umask 077; cp -p "$f" "$f.bak") || { red "备份 $f 失败"; return 1; }
-    tmp=$(mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
+    tmp=$(umask 077; mktemp "$CONF_DIR/.inbounds.XXXXXX") || { rm -f "$f.bak"; return 1; }
     if ! jq --arg sni "$REALITY_SNI" '
         (.inbounds[] | select(.tag=="vless-reality")) |= (
             .tls.server_name = $sni
@@ -4785,7 +4792,8 @@ CONN_SEM = threading.BoundedSemaphore(32)
 SUB_TOKEN_LOG_RE = re.compile(r"(/(?:sub|import)/)[^/\s?]+")
 HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\[\]:-]+$")
 CLASH_UA_RE = re.compile(r"clash|mihomo|flclash|verge|stash|meta", re.I)
-V2RAY_UA_RE = re.compile(r"v2rayng|v2rayn|v2ray|shadowrocket|nekobox|nekoray|v2box|foxray|streisand|karing|hiddify|happ", re.I)
+V2RAY_UA_RE = re.compile(r"v2rayng|v2rayn|v2ray|shadowrocket|nekobox|nekoray|v2box|foxray|streisand|karing|hiddify|happ|dalvik|okhttp", re.I)
+V2RAYNG_SUPPORTED_SCHEMES = ("vless://", "hysteria2://", "hy2://", "trojan://", "ss://", "vmess://", "wireguard://")
 RESERVED_NAMES = {
     "DIRECT", "REJECT", "PASS",
     "🚀 节点选择", "♻️ 自动选择", "🔯 故障转移", "⚖️ 负载均衡", "🤖 AI 服务", "📺 海外流媒体",
@@ -5896,15 +5904,41 @@ def make_handler(cfg_ref: dict):
             sub_v2ray = f"{scheme}://{raw_host}/sub/{req_token}?format=v2ray"
 
             q_title = quote(sub_title, safe="")
-            v2rayng_sub = f"v2rayng://install-sub?url={quote(sub_v2ray, safe='')}&name={q_title}#{q_title}"
-            v2rayng_cfg = f"v2rayng://install-config?url={quote(sub_v2ray, safe='')}#{q_title}"
+            v2rayng_sub = f"v2rayng://install-sub?url={quote(sub_v2ray, safe='')}#{q_title}"
             clash_deep = f"clash://install-config?url={quote(sub_clash, safe='')}&name={q_title}"
             sr_b64 = base64.urlsafe_b64encode(sub_v2ray.encode("utf-8")).decode("ascii").rstrip("=")
             sr_deep = f"shadowrocket://add/sub://{sr_b64}?remark={q_title}"
 
             b64_raw = MERGED_B64.read_text(encoding="utf-8", errors="replace").strip()
-            uri_cnt = len([u for u in base64.b64decode(b64_raw).decode("utf-8", errors="replace").splitlines() if u.strip()]) if b64_raw else 0
+            all_uris = [u.strip() for u in base64.b64decode(b64_raw).decode("utf-8", errors="replace").splitlines() if u.strip()] if b64_raw else []
+            v2ng_uris = [u for u in all_uris if u.lower().startswith(V2RAYNG_SUPPORTED_SCHEMES)]
+            uri_cnt = len(all_uris)
+            v2ng_cnt = len(v2ng_uris)
+            v2ng_raw_text = "\n".join(v2ng_uris)
+            # v2rayNG UrlSchemeActivity 会依次执行 getQueryParameter("url") + URLDecoder.decode() 两轮解码,
+            # 因此对标准 Base64 做双重 URL 编码且不附加 #fragment, 兼容新旧全部 v2rayNG 版本且绕过公网 http:// 拦截
+            v2ng_std_b64 = base64.b64encode(v2ng_raw_text.encode("utf-8")).decode("ascii") if v2ng_raw_text else ""
+            v2rayng_direct = f"v2rayng://install-config?url={quote(quote(v2ng_std_b64, safe=''), safe='')}" if v2ng_std_b64 else ""
             e = lambda s: html.escape(s, quote=True)
+
+            if scheme == "https":
+                v2ng_buttons_html = (
+                    f'<a class="btn btn-green" href="{e(v2rayng_sub)}">⚡ 一键导入到 v2rayNG（自动更新订阅，推荐）</a>\n'
+                    + (f'    <a class="btn btn-sm" href="{e(v2rayng_direct)}">直接导入当前全部 {v2ng_cnt} 条节点到 v2rayNG（无需拉取订阅）</a>' if v2rayng_direct else "")
+                )
+                http_tip_html = ""
+            else:
+                v2ng_buttons_html = (
+                    (f'<a class="btn btn-green" href="{e(v2rayng_direct)}">⚡ 一键导入全部 {v2ng_cnt} 条节点到 v2rayNG（HTTP 可用，推荐）</a>\n' if v2rayng_direct else "")
+                    + '    <button class="btn" type="button" onclick="cp(\'u_nodes\')">📋 一键复制全部节点链接（v2rayNG 点 + → 从剪贴板导入）</button>'
+                )
+                http_tip_html = (
+                    '<div class="tip">'
+                    '<strong>提示：</strong>当前汇总中心为 HTTP 协议，新版 v2rayNG 会自动拦截公网 HTTP 订阅一键导入。'
+                    '直接点上方<strong>绿色按钮</strong>即可一键导入全部 VLESS / Hysteria2 节点（若在微信/QQ 内打开请点右上角用系统浏览器打开，或点「一键复制全部节点链接」回 v2rayNG 从剪贴板导入）。'
+                    '如需在 v2rayNG 中自动更新 HTTP 订阅，请在 v2rayNG 左上角菜单 → 订阅分组设置 → + → 粘贴下方订阅地址 → 打开「允许不安全的 URL」→ 保存并更新订阅。'
+                    '</div>'
+                )
 
             page = f"""<!doctype html>
 <html lang="zh-CN">
@@ -5914,8 +5948,8 @@ def make_handler(cfg_ref: dict):
 <meta name="robots" content="noindex,nofollow">
 <title>{e(sub_title)} 一键订阅导入</title>
 <style>
-  :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --bdr:#334155; --acc:#38bdf8; --ok:#22c55e; }}
-  @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --bdr:#e2e8f0; --acc:#0284c7; --ok:#16a34a; }} }}
+  :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --bdr:#334155; --acc:#38bdf8; --ok:#22c55e; --warnbg:rgba(245,158,11,.12); --warnbdr:rgba(245,158,11,.4); }}
+  @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --bdr:#e2e8f0; --acc:#0284c7; --ok:#16a34a; --warnbg:#fffbeb; --warnbdr:#fcd34d; }} }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; padding:20px 14px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }}
   .wrap {{ max-width:520px; margin:0 auto; }}
@@ -5926,9 +5960,11 @@ def make_handler(cfg_ref: dict):
   .btn-primary {{ background:var(--acc); color:#fff; border-color:transparent; }}
   .btn-green {{ background:var(--ok); color:#fff; border-color:transparent; }}
   .btn-sm {{ font-size:13px; padding:9px 12px; color:var(--muted); }}
+  .tip {{ font-size:12px; line-height:1.6; padding:10px 12px; border-radius:10px; background:var(--warnbg); border:1px solid var(--warnbdr); margin:10px 0 14px; color:var(--fg); }}
   .sec {{ margin-top:16px; padding-top:14px; border-top:1px solid var(--bdr); }}
   .lbl {{ font-size:12px; color:var(--muted); margin-bottom:6px; }}
   .box {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; word-break:break-all; padding:10px; border-radius:8px; border:1px solid var(--bdr); margin-bottom:8px; }}
+  .hidden {{ display:none; }}
   .toast {{ position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:#0f172a; color:#fff; padding:8px 16px; border-radius:999px; font-size:13px; opacity:0; transition:opacity .2s; pointer-events:none; }}
   .toast.show {{ opacity:1; }}
 </style>
@@ -5937,12 +5973,12 @@ def make_handler(cfg_ref: dict):
 <div class="wrap">
   <div class="card">
     <h1>{e(sub_title)} 一键导入订阅</h1>
-    <p class="sub">当前已聚合 {uri_cnt} 条节点 · 自动每 {e(cfg.get("HUB_SUB_INTERVAL", "1"))} 小时同步更新</p>
+    <p class="sub">当前已聚合 {uri_cnt} 条节点（v2rayNG 兼容 {v2ng_cnt} 条）· 自动每 {e(cfg.get("HUB_SUB_INTERVAL", "1"))} 小时同步更新</p>
 
-    <a class="btn btn-green" href="{e(v2rayng_sub)}">⚡ 一键导入到 v2rayNG（推荐）</a>
+    {v2ng_buttons_html}
     <a class="btn btn-primary" href="{e(clash_deep)}">🚀 一键导入到 Clash Verge / FlClash / Mihomo</a>
     <a class="btn" href="{e(sr_deep)}">🛰️ 一键导入到 Shadowrocket (iOS)</a>
-    <a class="btn btn-sm" href="{e(v2rayng_cfg)}">旧版 v2rayNG 兼容导入 (install-config)</a>
+    {http_tip_html}
 
     <div class="sec">
       <div class="lbl">v2rayNG / v2rayN 专用订阅地址（Base64）</div>
@@ -5953,6 +5989,7 @@ def make_handler(cfg_ref: dict):
       <div class="box" id="u_cl">{e(sub_clash)}</div>
       <button class="btn btn-sm" type="button" onclick="cp('u_cl')">复制通用订阅地址</button>
     </div>
+    <pre class="hidden" id="u_nodes">{e(v2ng_raw_text)}</pre>
   </div>
 </div>
 <div class="toast" id="toast">已复制到剪贴板</div>
@@ -6833,7 +6870,8 @@ hub_show_qr() {
     if ! command -v qrencode >/dev/null 2>&1; then
         pkg_install qrencode || { yellow "未能安装 qrencode, 请直接在手机浏览器打开导入页链接"; return 1; }
     fi
-    local hub_port sub_tok tls_cert tls_key scheme=http ip import_url v2_url
+    [ -f "$HUB_DIR/merged.b64" ] || hub_merge_now quiet || true
+    local hub_port sub_tok tls_cert tls_key scheme=http ip import_url v2_url v2_uris v2_cnt
     hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
     sub_tok=$(env_get "$HUB_ENV" HUB_SUB_TOKEN "")
     tls_cert=$(env_get "$HUB_ENV" HUB_TLS_CERT "")
@@ -6843,15 +6881,37 @@ hub_show_qr() {
     import_url="${scheme}://${ip}:${hub_port}/import/${sub_tok}"
     v2_url="${scheme}://${ip}:${hub_port}/sub/${sub_tok}?format=v2ray"
 
-    ui_banner "Q-PLUS Hub  ·  手机扫码一键导入 (v2rayNG / Clash)" "支持相机扫码与 v2rayNG 直接扫码"
+    ui_banner "Q-PLUS Hub  ·  手机扫码一键导入 (v2rayNG / Clash)" "支持系统相机扫码与 v2rayNG 直接扫码"
     echo
-    green "=== 1. 手机浏览器扫码打开 -> 点击「一键导入到 v2rayNG / Clash / Shadowrocket」 ==="
+    green "=== 1. 手机系统相机 / 浏览器扫码 -> 点绿色按钮一键导入到 v2rayNG / Clash / Shadowrocket ==="
     echo "  ${import_url}"
     qrencode -t ANSIUTF8 -m 1 "$import_url" 2>/dev/null || qrencode -t UTF8 "$import_url" 2>/dev/null || true
     echo
-    green "=== 2. v2rayNG 订阅地址二维码 (v2rayNG 订阅设置或扫描直接识别) ==="
-    echo "  ${v2_url}"
-    qrencode -t ANSIUTF8 -m 1 "$v2_url" 2>/dev/null || qrencode -t UTF8 "$v2_url" 2>/dev/null || true
+    if [ "$scheme" = https ]; then
+        green "=== 2. v2rayNG App 内「+ → 扫描二维码」直接导入 HTTPS 订阅 ==="
+        echo "  ${v2_url}"
+        qrencode -t ANSIUTF8 -m 1 "$v2_url" 2>/dev/null || qrencode -t UTF8 "$v2_url" 2>/dev/null || true
+    else
+        v2_uris=$(python3 -c '
+import base64, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(0)
+raw = base64.b64decode(p.read_text(encoding="utf-8", errors="replace").strip() or b"").decode("utf-8", errors="replace")
+ok = ("vless://", "hysteria2://", "hy2://", "trojan://", "ss://", "vmess://", "wireguard://")
+lines = [l.strip() for l in raw.splitlines() if l.strip().lower().startswith(ok)]
+print("\n".join(lines))
+' "$HUB_DIR/merged.b64" 2>/dev/null || true)
+        v2_cnt=$(printf '%s\n' "$v2_uris" | awk 'NF{c++} END{print c+0}')
+        if [ -n "$v2_uris" ] && [ "${#v2_uris}" -le 1600 ]; then
+            green "=== 2. v2rayNG App 内「+ → 扫描二维码」直接导入全部 ${v2_cnt} 条节点 (HTTP 专用, 免 HTTPS) ==="
+            printf "  ${C_DIM}(因 v2rayNG 拦截公网 http:// 订阅扫码，此码已直接编码全部 VLESS / Hysteria2 节点链接)${C_RST}\n"
+            qrencode -t ANSIUTF8 -m 1 "$v2_uris" 2>/dev/null || qrencode -t UTF8 "$v2_uris" 2>/dev/null || true
+        else
+            yellow "=== 2. 节点较多 (${v2_cnt} 条, 超过单个二维码清晰容量) ==="
+            echo "  请用手机系统相机 / 浏览器扫描上方【第 1 个二维码】，打开页面后直接点绿色按钮即可一键导入全部节点到 v2rayNG！"
+        fi
+    fi
 }
 
 hub_show_info() {
@@ -6872,7 +6932,9 @@ hub_show_info() {
     v2_url="${scheme}://${ip}:${hub_port}/sub/${sub_tok}?format=v2ray"
     v2_url_enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$v2_url" 2>/dev/null || true)
     v2_deep=""
-    [ -n "$v2_url_enc" ] && v2_deep="v2rayng://install-sub?url=${v2_url_enc}&name=${sub_title}#${sub_title}"
+    if [ "$scheme" = https ] && [ -n "$v2_url_enc" ]; then
+        v2_deep="v2rayng://install-sub?url=${v2_url_enc}#${sub_title}"
+    fi
 
     ui_banner "Q-PLUS 多 VPS 汇总中心接入信息" "规则集: ${rule_prof:-meta-mrs}"
     printf "  ${C_DIM}服务状态${C_RST}    %s  (协议: %s, 端口: tcp/%s)\n" "$(svc_is_active q-plus-hub && echo "${C_GREEN}运行中${C_RST}" || echo "${C_RED}未运行${C_RST}")" "$scheme" "$hub_port"
@@ -6880,20 +6942,22 @@ hub_show_info() {
     printf "  ${C_DIM}节点目录${C_RST}    %s\n" "$HUB_NODES_DIR"
     ui_hr light
     green "=== 1. 📱 客户端一键订阅地址 (Clash Verge Rev / FlClash / Mihomo / v2rayNG / Shadowrocket) ==="
-    echo "  [通用订阅 (自动按客户端识别返回 YAML 或 v2rayNG Base64)]:"
+    echo "  [手机浏览器一键导入页 (最推荐: 支持 v2rayNG / Clash / Shadowrocket 一键导入, HTTP/HTTPS 通用)]:"
+    echo "  ${scheme}://${ip}:${hub_port}/import/${sub_tok}"
+    echo
+    echo "  [通用订阅 (Clash/Mihomo 返回 YAML, v2rayNG 自动返回 Base64)]:"
     echo "  ${scheme}://${ip}:${hub_port}/sub/${sub_tok}"
     echo
     echo "  [v2rayNG / v2rayN 专用 Base64 订阅地址]:"
     echo "  ${v2_url}"
-    echo
-    echo "  [手机浏览器一键导入页 (打开即点按钮唤起 v2rayNG / Clash / Shadowrocket)]:"
-    echo "  ${scheme}://${ip}:${hub_port}/import/${sub_tok}"
-    if [ -n "$v2_deep" ]; then
+    if [ "$scheme" = http ]; then
+        printf "  ${C_YELLOW}v2rayNG 提示: HTTP 协议下 v2rayNG 默认拦截直接扫/粘贴 HTTP 订阅; 请用手机浏览器打开上方 /import/ 页点绿色按钮一键导入，或运行 sudo q hub qr 用 v2rayNG 扫第 2 个节点码; 若需 HTTP 自动更新订阅请在 v2rayNG「订阅分组设置」开启「允许不安全的 URL」。${C_RST}\n"
+    elif [ -n "$v2_deep" ]; then
         echo
-        echo "  [v2rayNG 一键导入深链 (手机直接点击唤起)]:"
+        echo "  [v2rayNG HTTPS 订阅一键导入深链]:"
         echo "  ${v2_deep}"
     fi
-    printf "  ${C_DIM}提示: 运行 ${C_CYAN}sudo q hub qr${C_DIM} 可在终端展示手机扫码一键导入二维码。${C_RST}\n"
+    printf "  ${C_DIM}提示: 运行 ${C_CYAN}sudo q hub qr${C_DIM} 可在终端展示手机相机与 v2rayNG 直扫二维码。${C_RST}\n"
     echo
     green "=== 2. 🖥️ 其他 VPS 傻瓜式一键加入命令 (直接整行复制粘贴到任意其他 VPS 回车即可!) ==="
     echo "  [新 VPS 全自动部署并自动按地区命名加入]:"
