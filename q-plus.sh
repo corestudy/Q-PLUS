@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# q-plus.sh  —  Q-PLUS v1.0.5 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
+# q-plus.sh  —  Q-PLUS v1.0.6 (sing-box / AdGuardHome / Teleproxy 跨发行版一键管理脚本)
 #
 # 兼容主流 Linux 发行版 (Debian / Ubuntu / CentOS / Rocky / Alma / Fedora /
 # Alpine / Arch / openSUSE), 自动适配包管理器与 systemd / OpenRC:
@@ -23,7 +23,7 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 # ----------------------------- 常量 -----------------------------------------
-SCRIPT_VERSION="1.0.5"
+SCRIPT_VERSION="1.0.6"
 SCRIPT_URL=https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.sh
 SCRIPT_COMMITS_API="https://api.github.com/repos/corestudy/Q-PLUS/commits?path=q-plus.sh&per_page=8"
 SHORTCUT_BIN=/usr/local/bin/q-plus.sh
@@ -32,6 +32,13 @@ LAST_UPDATE_REPORT=/var/log/sb-last-update.log
 # ----------------------------- 版本更新日志 (按倒序维护, 每次发版置顶追加) ---
 # 格式约定: 标题行必须以 "=== vX.Y.Z (YYYY-MM-DD) ===" 开头, 供更新时自动截取新旧版本差异
 read -r -d '' SCRIPT_CHANGELOG <<'CHANGELOG_EOF' || true
+=== v1.0.6 (2026-12-31) ===
+- 汇总中心客户端一键订阅全面支持 v2rayNG 一键导入:
+  * 合并 YAML 时自动同步生成全节点标准 URI Base64 订阅 (/etc/q-plus-hub/merged.b64, 完整支持 VLESS-Reality / Hysteria2 / TUIC / Trojan / SS)
+  * 同一订阅地址 /sub/<TOKEN> 自动根据 User-Agent 识别客户端 (Clash/Mihomo 返回 YAML, v2rayNG/v2rayN/Shadowrocket/NekoBox 自动返回 Base64), 亦支持 ?format=v2ray 与 ?format=clash 显式指定
+  * 新增手机浏览器一键导入页 /import/<TOKEN>: 打开页面直接点击按钮唤起「一键导入到 v2rayNG」(支持 install-sub 与旧版 install-config) / Clash / Shadowrocket, 日志同样严格脱敏 /import/***
+  * 新增 sudo q hub qr 命令与汇总信息页二维码展示, 手机扫码即可一键导入 v2rayNG
+
 === v1.0.5 (2026-12-11) ===
 - 将原「重置凭据、密钥与端口」拆分为两个独立按钮: 菜单 5「重置凭据与密钥 (保留端口)」与菜单 6「修改 / 重置代理端口」
 - 重置凭据与密钥时严格保留现有监听端口，避免触发 GCP / AWS / Oracle 云安全组重新放行
@@ -4506,6 +4513,7 @@ Q-PLUS Multi-VPS YAML Hub (Zero external dependencies, Python 3 stdlib only)
 - Subcommand `serve`: lightweight token-authenticated HTTP push receiver + Mihomo subscription server.
 """
 from contextlib import contextmanager
+import base64
 import datetime
 try:
     import fcntl
@@ -4513,6 +4521,7 @@ except ImportError:
     fcntl = None
 import hashlib
 import hmac
+import html
 import http.server
 import json
 import os
@@ -4526,7 +4535,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 HUB_DIR = Path(os.environ.get("HUB_DIR", "/etc/q-plus-hub"))
 HUB_ENV = HUB_DIR / "hub.env"
@@ -4534,6 +4543,7 @@ NODE_TOKENS_ENV = HUB_DIR / "node-tokens.env"
 MERGE_LOCK_FILE = HUB_DIR / ".merge.lock"
 NODES_DIR = HUB_DIR / "nodes"
 MERGED_YAML = HUB_DIR / "merged.yaml"
+MERGED_B64 = HUB_DIR / "merged.b64"
 LOCAL_CLASH_FILE = Path(os.environ.get("CLASH_FILE", "/etc/sing-box/clash-meta.yaml"))
 HUB_LOG = Path(os.environ.get("HUB_LOG", "/var/log/q-plus-hub.log"))
 
@@ -4546,7 +4556,10 @@ YAML_DISALLOWED_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 MERGE_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
 CONN_SEM = threading.BoundedSemaphore(32)
-SUB_TOKEN_LOG_RE = re.compile(r"(/sub/)[^/\s?]+")
+SUB_TOKEN_LOG_RE = re.compile(r"(/(?:sub|import)/)[^/\s?]+")
+HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\[\]:-]+$")
+CLASH_UA_RE = re.compile(r"clash|mihomo|flclash|verge|stash|meta", re.I)
+V2RAY_UA_RE = re.compile(r"v2rayng|v2rayn|v2ray|shadowrocket|nekobox|nekoray|v2box|foxray|streisand|karing|hiddify|happ", re.I)
 RESERVED_NAMES = {
     "DIRECT", "REJECT", "PASS",
     "🚀 节点选择", "♻️ 自动选择", "🔯 故障转移", "⚖️ 负载均衡", "🤖 AI 服务", "📺 海外流媒体",
@@ -4975,6 +4988,149 @@ def build_rule_providers_and_rules(profile: str, cdn: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _extract_alpn(block_lines: list, default: str = "") -> str:
+    in_alpn = False
+    alpn_indent = 0
+    vals = []
+    for ln in block_lines:
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        m_inline = re.match(r"^\s*alpn\s*:\s*\[([^\]]*)\]", ln)
+        if m_inline:
+            items = [x.strip().strip('"').strip("'") for x in m_inline.group(1).split(",") if x.strip()]
+            return ",".join(items) if items else default
+        m_start = re.match(r"^(\s*)alpn\s*:\s*$", ln)
+        if m_start:
+            in_alpn = True
+            alpn_indent = len(m_start.group(1))
+            continue
+        if in_alpn:
+            ind = len(ln) - len(ln.lstrip(" "))
+            if ind > alpn_indent and s.startswith("- "):
+                v = s[2:].strip().strip('"').strip("'")
+                if v:
+                    vals.append(v)
+            else:
+                in_alpn = False
+    return ",".join(vals) if vals else default
+
+
+def _fmt_host(server: str) -> str:
+    s = server.strip().strip("[]")
+    return f"[{s}]" if ":" in s else s
+
+
+def proxy_block_to_uri(name: str, block: list) -> str:
+    """Convert a Mihomo/Clash proxy block into a standard share URI compatible with v2rayNG / v2rayN / Shadowrocket."""
+    ptype = _extract_field_from_block(block, "type").lower()
+    server = _extract_field_from_block(block, "server")
+    port = _extract_field_from_block(block, "port")
+    if not ptype or not server or not port:
+        return ""
+    host = _fmt_host(server)
+    frag = quote(name, safe="-_.~")
+
+    if ptype == "vless":
+        uuid = _extract_field_from_block(block, "uuid")
+        if not uuid:
+            return ""
+        flow = _extract_field_from_block(block, "flow")
+        net = _extract_field_from_block(block, "network") or "tcp"
+        sni = _extract_field_from_block(block, "servername") or _extract_field_from_block(block, "sni")
+        fp = _extract_field_from_block(block, "client-fingerprint") or "chrome"
+        pbk = _extract_field_from_block(block, "public-key")
+        sid = _extract_field_from_block(block, "short-id")
+        tls_on = _extract_field_from_block(block, "tls").lower() in ("true", "1", "yes")
+        params = ["encryption=none"]
+        if flow:
+            params.append(f"flow={quote(flow, safe='')}")
+        if pbk:
+            params.append("security=reality")
+            if sni:
+                params.append(f"sni={quote(sni, safe='')}")
+            params.append(f"fp={quote(fp, safe='')}")
+            params.append(f"pbk={quote(pbk, safe='')}")
+            if sid:
+                params.append(f"sid={quote(sid, safe='')}")
+        elif tls_on:
+            params.append("security=tls")
+            if sni:
+                params.append(f"sni={quote(sni, safe='')}")
+            if fp:
+                params.append(f"fp={quote(fp, safe='')}")
+        else:
+            params.append("security=none")
+        params.append(f"type={quote(net, safe='')}")
+        if net == "tcp":
+            params.append("headerType=none")
+        return f"vless://{quote(uuid, safe='-')}@{host}:{port}?{'&'.join(params)}#{frag}"
+
+    if ptype == "hysteria2":
+        pwd = _extract_field_from_block(block, "password")
+        if not pwd:
+            return ""
+        sni = _extract_field_from_block(block, "sni") or "www.bing.com"
+        fp = _extract_field_from_block(block, "fingerprint")
+        alpn = _extract_alpn(block, "h3")
+        skip = _extract_field_from_block(block, "skip-cert-verify").lower() in ("true", "1", "yes")
+        obfs = _extract_field_from_block(block, "obfs")
+        obfs_pwd = _extract_field_from_block(block, "obfs-password")
+        params = [f"sni={quote(sni, safe='')}"]
+        if skip or fp:
+            params.append("insecure=1")
+        if fp:
+            params.append(f"pinSHA256={quote(fp, safe='')}")
+        if alpn:
+            params.append(f"alpn={quote(alpn, safe=',')}")
+        if obfs:
+            params.append(f"obfs={quote(obfs, safe='')}")
+            if obfs_pwd:
+                params.append(f"obfs-password={quote(obfs_pwd, safe='')}")
+        return f"hysteria2://{quote(pwd, safe='')}@{host}:{port}/?{'&'.join(params)}#{frag}"
+
+    if ptype == "tuic":
+        uuid = _extract_field_from_block(block, "uuid")
+        pwd = _extract_field_from_block(block, "password")
+        if not uuid or not pwd:
+            return ""
+        sni = _extract_field_from_block(block, "sni") or "www.bing.com"
+        cc = _extract_field_from_block(block, "congestion-controller") or "bbr"
+        urm = _extract_field_from_block(block, "udp-relay-mode") or "native"
+        alpn = _extract_alpn(block, "h3")
+        skip = _extract_field_from_block(block, "skip-cert-verify").lower() in ("true", "1", "yes")
+        params = [
+            f"sni={quote(sni, safe='')}",
+            f"congestion_control={quote(cc, safe='')}",
+            f"udp_relay_mode={quote(urm, safe='')}",
+        ]
+        if alpn:
+            params.append(f"alpn={quote(alpn, safe=',')}")
+        if skip:
+            params.append("allow_insecure=1")
+        return f"tuic://{quote(uuid, safe='-')}:{quote(pwd, safe='')}@{host}:{port}?{'&'.join(params)}#{frag}"
+
+    if ptype == "trojan":
+        pwd = _extract_field_from_block(block, "password")
+        if not pwd:
+            return ""
+        sni = _extract_field_from_block(block, "sni") or _extract_field_from_block(block, "servername")
+        params = ["security=tls", "type=tcp"]
+        if sni:
+            params.append(f"sni={quote(sni, safe='')}")
+        return f"trojan://{quote(pwd, safe='')}@{host}:{port}?{'&'.join(params)}#{frag}"
+
+    if ptype == "ss":
+        cipher = _extract_field_from_block(block, "cipher")
+        pwd = _extract_field_from_block(block, "password")
+        if not cipher or not pwd:
+            return ""
+        userinfo = base64.urlsafe_b64encode(f"{cipher}:{pwd}".encode("utf-8")).decode("ascii").rstrip("=")
+        return f"ss://{userinfo}@{host}:{port}#{frag}"
+
+    return ""
+
+
 def _emit_group(name: str, gtype: str, members: list, extra: list = None) -> list:
     out = [f"  - name: {yaml_quote(name)}", f"    type: {gtype}"]
     if extra:
@@ -5207,13 +5363,36 @@ def merge_all(cfg: dict, _locked: bool = False) -> dict:
             pass
         raise
 
+    # 同步生成 v2rayNG / v2rayN / Shadowrocket 通用 Base64 聚合订阅 (merged.b64)
+    uris = []
+    for pname, block in all_proxies:
+        uri = proxy_block_to_uri(pname, block)
+        if uri:
+            uris.append(uri)
+    raw_uris = ("\n".join(uris) + ("\n" if uris else "")).encode("utf-8")
+    b64_text = base64.b64encode(raw_uris).decode("ascii") + "\n"
+    bfd, btmp_path = tempfile.mkstemp(dir=str(HUB_DIR), prefix=".merged-b64-", suffix=".tmp")
+    try:
+        with os.fdopen(bfd, "w", encoding="utf-8", newline="\n") as bfh:
+            bfh.write(b64_text)
+        os.chmod(btmp_path, 0o600)
+        os.replace(btmp_path, MERGED_B64)
+    except Exception:
+        try:
+            os.unlink(btmp_path)
+        except OSError:
+            pass
+        raise
+
     return {
         "ok": True,
         "total_nodes": len(node_summary),
         "total_proxies": len(proxy_names),
+        "v2ray_uris": len(uris),
         "regions": region_names,
         "rule_profile": profile,
         "merged_file": str(MERGED_YAML),
+        "merged_b64": str(MERGED_B64),
         "nodes": node_summary,
     }
 
@@ -5296,6 +5475,22 @@ def make_handler(cfg_ref: dict):
                     return True
             return False
 
+        def _detect_sub_format(self, query: str) -> str:
+            qs = parse_qs(query, keep_blank_values=False)
+            fmt = (qs.get("format") or qs.get("target") or qs.get("client") or qs.get("flag") or [""])[0].strip().lower()
+            if fmt in ("v2ray", "v2rayng", "v2rayn", "b64", "base64", "uri"):
+                return "v2ray"
+            if fmt in ("raw", "plain", "txt"):
+                return "raw"
+            if fmt in ("clash", "mihomo", "meta", "yaml"):
+                return "clash"
+            ua = self.headers.get("User-Agent", "")
+            if CLASH_UA_RE.search(ua):
+                return "clash"
+            if V2RAY_UA_RE.search(ua):
+                return "v2ray"
+            return "clash"
+
         def _serve_sub(self, cfg: dict, head_only: bool = False):
             parsed = urlparse(self.path)
             req_token = parsed.path[len("/sub/"):].strip("/")
@@ -5303,23 +5498,42 @@ def make_handler(cfg_ref: dict):
             if not expected or not hmac.compare_digest(req_token, expected):
                 self._send_json(403, {"ok": False, "error": "forbidden"})
                 return
-            if not MERGED_YAML.is_file():
+            fmt = self._detect_sub_format(parsed.query)
+            if not MERGED_YAML.is_file() or (fmt in ("v2ray", "raw") and not MERGED_B64.is_file()):
                 merge_all(cfg)
-            data = MERGED_YAML.read_bytes()
-            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
             sub_name = re.sub(r"[^A-Za-z0-9._-]", "", cfg.get("HUB_SUB_NAME", "Q-PLUS.yaml")) or "Q-PLUS.yaml"
+            sub_title = sub_name[:-5] if sub_name.lower().endswith(".yaml") else sub_name
+            sub_title_b64 = base64.b64encode(sub_title.encode("utf-8")).decode("ascii")
             interval = re.sub(r"[^0-9]", "", cfg.get("HUB_SUB_INTERVAL", "1")) or "1"
+
+            if fmt == "v2ray":
+                data = MERGED_B64.read_bytes()
+                ctype = "text/plain; charset=utf-8"
+                fname = f"{sub_title}-v2ray.txt"
+            elif fmt == "raw":
+                b64_raw = MERGED_B64.read_text(encoding="utf-8", errors="replace").strip()
+                data = base64.b64decode(b64_raw) if b64_raw else b""
+                ctype = "text/plain; charset=utf-8"
+                fname = f"{sub_title}-uris.txt"
+            else:
+                data = MERGED_YAML.read_bytes()
+                ctype = "text/yaml; charset=utf-8"
+                fname = sub_name
+
+            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
             inm = self.headers.get("If-None-Match", "").strip()
             if inm and inm == etag:
                 self.send_response(304)
                 self.send_header("ETag", etag)
+                self.send_header("Profile-Title", f"base64:{sub_title_b64}")
                 self.send_header("Profile-Update-Interval", interval)
                 self.send_header("Cache-Control", "no-cache, must-revalidate")
                 self.end_headers()
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "text/yaml; charset=utf-8")
-            self.send_header("Content-Disposition", f"attachment; filename={sub_name}")
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", f"attachment; filename={fname}")
+            self.send_header("Profile-Title", f"base64:{sub_title_b64}")
             self.send_header("Profile-Update-Interval", interval)
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-cache, must-revalidate")
@@ -5327,6 +5541,123 @@ def make_handler(cfg_ref: dict):
             self.end_headers()
             if not head_only:
                 self.wfile.write(data)
+
+        def _serve_import_page(self, cfg: dict, head_only: bool = False):
+            parsed = urlparse(self.path)
+            req_token = parsed.path[len("/import/"):].strip("/")
+            expected = cfg.get("HUB_SUB_TOKEN", "")
+            if not expected or not hmac.compare_digest(req_token, expected):
+                self._send_json(403, {"ok": False, "error": "forbidden"})
+                return
+            if not MERGED_YAML.is_file() or not MERGED_B64.is_file():
+                merge_all(cfg)
+
+            raw_host = (self.headers.get("Host") or "").strip()
+            if not raw_host or not HOST_HEADER_RE.match(raw_host):
+                port = cfg.get("HUB_PORT", "18888")
+                raw_host = f"127.0.0.1:{port}"
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if xfp in ("http", "https"):
+                scheme = xfp
+            else:
+                scheme = "https" if getattr(self.server, "tls_context", None) is not None else "http"
+
+            sub_name = re.sub(r"[^A-Za-z0-9._-]", "", cfg.get("HUB_SUB_NAME", "Q-PLUS.yaml")) or "Q-PLUS.yaml"
+            sub_title = sub_name[:-5] if sub_name.lower().endswith(".yaml") else sub_name
+            sub_clash = f"{scheme}://{raw_host}/sub/{req_token}"
+            sub_v2ray = f"{scheme}://{raw_host}/sub/{req_token}?format=v2ray"
+
+            q_title = quote(sub_title, safe="")
+            v2rayng_sub = f"v2rayng://install-sub?url={quote(sub_v2ray, safe='')}&name={q_title}#{q_title}"
+            v2rayng_cfg = f"v2rayng://install-config?url={quote(sub_v2ray, safe='')}#{q_title}"
+            clash_deep = f"clash://install-config?url={quote(sub_clash, safe='')}&name={q_title}"
+            sr_b64 = base64.urlsafe_b64encode(sub_v2ray.encode("utf-8")).decode("ascii").rstrip("=")
+            sr_deep = f"shadowrocket://add/sub://{sr_b64}?remark={q_title}"
+
+            b64_raw = MERGED_B64.read_text(encoding="utf-8", errors="replace").strip()
+            uri_cnt = len([u for u in base64.b64decode(b64_raw).decode("utf-8", errors="replace").splitlines() if u.strip()]) if b64_raw else 0
+            e = lambda s: html.escape(s, quote=True)
+
+            page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{e(sub_title)} 一键订阅导入</title>
+<style>
+  :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --bdr:#334155; --acc:#38bdf8; --ok:#22c55e; }}
+  @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --bdr:#e2e8f0; --acc:#0284c7; --ok:#16a34a; }} }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; padding:20px 14px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }}
+  .wrap {{ max-width:520px; margin:0 auto; }}
+  .card {{ background:var(--card); border:1px solid var(--bdr); border-radius:16px; padding:20px; box-shadow:0 8px 24px rgba(0,0,0,.12); }}
+  h1 {{ margin:0 0 6px; font-size:20px; }}
+  .sub {{ margin:0 0 18px; color:var(--muted); font-size:13px; }}
+  .btn {{ display:block; width:100%; text-align:center; text-decoration:none; padding:13px 16px; border-radius:11px; font-weight:600; font-size:15px; margin-bottom:10px; border:1px solid var(--bdr); color:var(--fg); background:transparent; cursor:pointer; }}
+  .btn-primary {{ background:var(--acc); color:#fff; border-color:transparent; }}
+  .btn-green {{ background:var(--ok); color:#fff; border-color:transparent; }}
+  .btn-sm {{ font-size:13px; padding:9px 12px; color:var(--muted); }}
+  .sec {{ margin-top:16px; padding-top:14px; border-top:1px solid var(--bdr); }}
+  .lbl {{ font-size:12px; color:var(--muted); margin-bottom:6px; }}
+  .box {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; word-break:break-all; padding:10px; border-radius:8px; border:1px solid var(--bdr); margin-bottom:8px; }}
+  .toast {{ position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:#0f172a; color:#fff; padding:8px 16px; border-radius:999px; font-size:13px; opacity:0; transition:opacity .2s; pointer-events:none; }}
+  .toast.show {{ opacity:1; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>{e(sub_title)} 一键导入订阅</h1>
+    <p class="sub">当前已聚合 {uri_cnt} 条节点 · 自动每 {e(cfg.get("HUB_SUB_INTERVAL", "1"))} 小时同步更新</p>
+
+    <a class="btn btn-green" href="{e(v2rayng_sub)}">⚡ 一键导入到 v2rayNG（推荐）</a>
+    <a class="btn btn-primary" href="{e(clash_deep)}">🚀 一键导入到 Clash Verge / FlClash / Mihomo</a>
+    <a class="btn" href="{e(sr_deep)}">🛰️ 一键导入到 Shadowrocket (iOS)</a>
+    <a class="btn btn-sm" href="{e(v2rayng_cfg)}">旧版 v2rayNG 兼容导入 (install-config)</a>
+
+    <div class="sec">
+      <div class="lbl">v2rayNG / v2rayN 专用订阅地址（Base64）</div>
+      <div class="box" id="u_v2">{e(sub_v2ray)}</div>
+      <button class="btn btn-sm" type="button" onclick="cp('u_v2')">复制 v2rayNG 订阅地址</button>
+
+      <div class="lbl" style="margin-top:10px;">Clash / Mihomo 通用订阅地址（亦支持 v2rayNG 自动识别）</div>
+      <div class="box" id="u_cl">{e(sub_clash)}</div>
+      <button class="btn btn-sm" type="button" onclick="cp('u_cl')">复制通用订阅地址</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast">已复制到剪贴板</div>
+<script>
+function cp(id) {{
+  var t = document.getElementById(id).textContent.trim();
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(t).then(ok, function() {{ fb(t); }});
+  }} else {{ fb(t); }}
+}}
+function fb(t) {{
+  var ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta);
+  ta.select(); try {{ document.execCommand('copy'); ok(); }} catch(e) {{}}
+  document.body.removeChild(ta);
+}}
+function ok() {{
+  var el = document.getElementById('toast'); el.classList.add('show');
+  setTimeout(function() {{ el.classList.remove('show'); }}, 1600);
+}}
+</script>
+</body>
+</html>
+""".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Robots-Tag", "noindex, nofollow")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(page)
 
         def do_HEAD(self):
             cfg = load_env(HUB_ENV)
@@ -5338,6 +5669,9 @@ def make_handler(cfg_ref: dict):
                 return
             if path.startswith("/sub/"):
                 self._serve_sub(cfg, head_only=True)
+                return
+            if path.startswith("/import/"):
+                self._serve_import_page(cfg, head_only=True)
                 return
             self.send_response(404)
             self.end_headers()
@@ -5353,6 +5687,10 @@ def make_handler(cfg_ref: dict):
 
             if path.startswith("/sub/"):
                 self._serve_sub(cfg, head_only=False)
+                return
+
+            if path.startswith("/import/"):
+                self._serve_import_page(cfg, head_only=False)
                 return
 
             if path == "/api/nodes":
@@ -6126,31 +6464,78 @@ PY_PROBE
     ip=$(get_ip); [ -n "$ip" ] || ip='<汇总VPS_IP>'
     echo
     ui_hr light
-    green "最新订阅已生效! 请在 Clash Verge Rev / FlClash / Mihomo 中点击「更新订阅」:"
-    echo "  ${scheme}://${ip}:${hub_port}/sub/${sub_tok}"
+    green "最新订阅已生效! 请在 Clash Verge Rev / FlClash / Mihomo / v2rayNG 中点击「更新订阅」:"
+    echo "  通用订阅 (自动识别 Clash/v2rayNG): ${scheme}://${ip}:${hub_port}/sub/${sub_tok}"
+    echo "  v2rayNG 专用 Base64 订阅:          ${scheme}://${ip}:${hub_port}/sub/${sub_tok}?format=v2ray"
+    echo "  手机浏览器一键导入页 (v2rayNG):    ${scheme}://${ip}:${hub_port}/import/${sub_tok}"
+}
+
+hub_show_qr() {
+    [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 32 中选 1 初始化)"; return 1; }
+    if ! command -v qrencode >/dev/null 2>&1; then
+        pkg_install qrencode || { yellow "未能安装 qrencode, 请直接在手机浏览器打开导入页链接"; return 1; }
+    fi
+    local hub_port sub_tok tls_cert tls_key scheme=http ip import_url v2_url
+    hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
+    sub_tok=$(env_get "$HUB_ENV" HUB_SUB_TOKEN "")
+    tls_cert=$(env_get "$HUB_ENV" HUB_TLS_CERT "")
+    tls_key=$(env_get "$HUB_ENV" HUB_TLS_KEY "")
+    [ -n "$tls_cert" ] && [ -n "$tls_key" ] && [ -f "$tls_cert" ] && [ -f "$tls_key" ] && scheme=https
+    ip=$(get_ip); [ -n "$ip" ] || { red "未能获取公网 IP, 无法生成二维码"; return 1; }
+    import_url="${scheme}://${ip}:${hub_port}/import/${sub_tok}"
+    v2_url="${scheme}://${ip}:${hub_port}/sub/${sub_tok}?format=v2ray"
+
+    ui_banner "Q-PLUS Hub  ·  手机扫码一键导入 (v2rayNG / Clash)" "支持相机扫码与 v2rayNG 直接扫码"
+    echo
+    green "=== 1. 手机浏览器扫码打开 -> 点击「一键导入到 v2rayNG / Clash / Shadowrocket」 ==="
+    echo "  ${import_url}"
+    qrencode -t ANSIUTF8 -m 1 "$import_url" 2>/dev/null || qrencode -t UTF8 "$import_url" 2>/dev/null || true
+    echo
+    green "=== 2. v2rayNG 订阅地址二维码 (v2rayNG 订阅设置或扫描直接识别) ==="
+    echo "  ${v2_url}"
+    qrencode -t ANSIUTF8 -m 1 "$v2_url" 2>/dev/null || qrencode -t UTF8 "$v2_url" 2>/dev/null || true
 }
 
 hub_show_info() {
     [ -f "$HUB_ENV" ] || { yellow "本机尚未初始化汇总中心 (可在菜单 32 中选 1 初始化)"; return 1; }
-    local hub_port push_tok sub_tok rule_prof tls_cert tls_key scheme=http ip
+    local hub_port push_tok sub_tok rule_prof tls_cert tls_key scheme=http ip sub_name sub_title v2_url v2_url_enc v2_deep
     hub_port=$(env_get "$HUB_ENV" HUB_PORT 18888)
     push_tok=$(env_get "$HUB_ENV" HUB_PUSH_TOKEN "")
     sub_tok=$(env_get "$HUB_ENV" HUB_SUB_TOKEN "")
     rule_prof=$(env_get "$HUB_ENV" HUB_RULE_PROFILE meta-mrs)
+    sub_name=$(env_get "$HUB_ENV" HUB_SUB_NAME Q-PLUS.yaml)
+    sub_title=${sub_name%.yaml}
     tls_cert=$(env_get "$HUB_ENV" HUB_TLS_CERT "")
     tls_key=$(env_get "$HUB_ENV" HUB_TLS_KEY "")
     if [ -n "$tls_cert" ] && [ -n "$tls_key" ] && [ -f "$tls_cert" ] && [ -f "$tls_key" ]; then
         scheme=https
     fi
     ip=$(get_ip); [ -n "$ip" ] || ip='<汇总VPS_IP>'
+    v2_url="${scheme}://${ip}:${hub_port}/sub/${sub_tok}?format=v2ray"
+    v2_url_enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$v2_url" 2>/dev/null || true)
+    v2_deep=""
+    [ -n "$v2_url_enc" ] && v2_deep="v2rayng://install-sub?url=${v2_url_enc}&name=${sub_title}#${sub_title}"
 
     ui_banner "Q-PLUS 多 VPS 汇总中心接入信息" "规则集: ${rule_prof:-meta-mrs}"
     printf "  ${C_DIM}服务状态${C_RST}    %s  (协议: %s, 端口: tcp/%s)\n" "$(svc_is_active q-plus-hub && echo "${C_GREEN}运行中${C_RST}" || echo "${C_RED}未运行${C_RST}")" "$scheme" "$hub_port"
-    printf "  ${C_DIM}合并文件${C_RST}    %s\n" "$HUB_MERGED_YAML"
+    printf "  ${C_DIM}合并文件${C_RST}    %s (Clash YAML) / %s (v2rayNG Base64)\n" "$HUB_MERGED_YAML" "$HUB_DIR/merged.b64"
     printf "  ${C_DIM}节点目录${C_RST}    %s\n" "$HUB_NODES_DIR"
     ui_hr light
-    green "=== 1. 📱 客户端一键订阅地址 (直接粘贴至 Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket) ==="
+    green "=== 1. 📱 客户端一键订阅地址 (Clash Verge Rev / FlClash / Mihomo / v2rayNG / Shadowrocket) ==="
+    echo "  [通用订阅 (自动按客户端识别返回 YAML 或 v2rayNG Base64)]:"
     echo "  ${scheme}://${ip}:${hub_port}/sub/${sub_tok}"
+    echo
+    echo "  [v2rayNG / v2rayN 专用 Base64 订阅地址]:"
+    echo "  ${v2_url}"
+    echo
+    echo "  [手机浏览器一键导入页 (打开即点按钮唤起 v2rayNG / Clash / Shadowrocket)]:"
+    echo "  ${scheme}://${ip}:${hub_port}/import/${sub_tok}"
+    if [ -n "$v2_deep" ]; then
+        echo
+        echo "  [v2rayNG 一键导入深链 (手机直接点击唤起)]:"
+        echo "  ${v2_deep}"
+    fi
+    printf "  ${C_DIM}提示: 运行 ${C_CYAN}sudo q hub qr${C_DIM} 可在终端展示手机扫码一键导入二维码。${C_RST}\n"
     echo
     green "=== 2. 🖥️ 其他 VPS 傻瓜式一键加入命令 (直接整行复制粘贴到任意其他 VPS 回车即可!) ==="
     echo "  [新 VPS 全自动部署并自动按地区命名加入]:"
@@ -6254,7 +6639,7 @@ hub_sync_menu() {
         echo
         ui_sec "汇总中心端 (在一台主 VPS 上启用)" "合并多机 YAML + >1k★ GitHub 主流分流 + 订阅服务"
         ui_row1 1 "部署 / 配置汇总中心 (Hub)"     "开启推送接收与统一 Mihomo YAML 订阅服务" "accent" 30
-        ui_row1 2 "查看订阅链接与节点绑定密钥"    "获取客户端订阅 URL 及其他 VPS 的绑定参数" "" 30
+        ui_row1 2 "查看订阅链接、v2rayNG 导入页"  "获取 Clash/v2rayNG 订阅 URL、手机一键导入页与二维码" "" 30
         ui_row1 3 "管理已汇总的 VPS 节点"         "查看各台 VPS 上报状态、移除下线节点" "" 30
         ui_row1 4 "一键汇总所有 YAML 并更新订阅"  "刷新本机 YAML + 聚合全部节点 + 探活校验 + 重启订阅服务" "accent" 30
         ui_row1 5 "切换 GitHub 高星分流规则集"    "MetaCubeX .mrs (5.8k★) / Loyalsoldier+blackmatrix7 (29k★)" "" 30
@@ -6272,7 +6657,7 @@ hub_sync_menu() {
         echo
         case $hc in
             1)  init_hub; pause ;;
-            2)  hub_show_info; pause ;;
+            2)  hub_show_info; echo; ask_yn "是否在终端显示手机扫码一键导入二维码 (v2rayNG / Clash)? [y/N]" n && hub_show_qr; pause ;;
             3)  hub_manage_nodes; pause ;;
             4)  hub_sync_and_update_all; pause ;;
             5)  hub_switch_rules; pause ;;
@@ -7952,11 +8337,12 @@ case "${1:-menu}" in
             merge)     hub_merge_now ;;
             update|refresh) hub_sync_and_update_all ;;
             info)      hub_show_info ;;
+            qr)        hub_show_qr ;;
             nodes)     hub_manage_nodes ;;
             rules)     hub_switch_rules ;;
             rotate)    hub_rotate_tokens ;;
             uninstall) uninstall_hub ;;
-            *)         echo "用法: q hub [menu|auto|init|info|merge|update|nodes|rules|rotate|uninstall]" >&2; exit 2 ;;
+            *)         echo "用法: q hub [menu|auto|init|info|qr|merge|update|nodes|rules|rotate|uninstall]" >&2; exit 2 ;;
         esac
         ;;
     update)

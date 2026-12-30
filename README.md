@@ -1,4 +1,4 @@
-# Q-PLUS (`v1.0.5`)
+# Q-PLUS (`v1.0.6`)
 
 > 跨发行版 Linux VPS 一键代理、多机节点 YAML 自动汇总与安全运维管理脚本（`sing-box` / `AdGuardHome` / `Teleproxy` / `Multi-VPS Hub`）
 
@@ -36,7 +36,8 @@ sudo q hub auto
 ```
 
 > 执行完成后会自动打印：
-> - **📱 客户端一键订阅地址**：`http://<主VPS_IP>:18888/sub/<SUB_TOKEN>`（直接粘贴进 Clash Verge Rev / FlClash / Mihomo Party / Shadowrocket，默认每 1 小时自动刷新）
+> - **📱 客户端一键订阅地址**：`http://<主VPS_IP>:18888/sub/<SUB_TOKEN>`（直接粘贴进 Clash Verge Rev / FlClash / Mihomo Party / **v2rayNG** / Shadowrocket，自动按客户端返回 Clash YAML 或 v2rayNG Base64，亦可用 `?format=v2ray` 显式指定，默认每 1 小时自动刷新）
+> - **⚡ 手机浏览器一键导入页**：`http://<主VPS_IP>:18888/import/<SUB_TOKEN>`（手机打开或跑 `sudo q hub qr` 扫码，直接点按钮一键唤起 **v2rayNG** / Clash / Shadowrocket 导入）
 > - **🖥️ 其他 VPS 一键加入命令**
 
 **第 2 ~ N 台 VPS（直接粘贴主 VPS 输出的加入命令，自动 GeoIP 地区命名防冲突）**：
@@ -87,7 +88,8 @@ sudo curl -fsSL https://raw.githubusercontent.com/corestudy/Q-PLUS/main/q-plus.s
 | `sudo q hub` | 打开「多 VPS 节点同步与 YAML 汇总中心」交互子菜单 |
 | `sudo q hub auto` / `sudo q hub init --auto` | 零交互在本机快速部署并启动 `q-plus-hub` 汇总中心（默认端口 `18888`，规则集 `meta-mrs`） |
 | `sudo q hub init` | 交互式配置汇总中心（自定义端口、规则集、是否合并本机节点） |
-| `sudo q hub info` | 查看客户端一键订阅 URL、其他 VPS 一键加入命令及服务状态 |
+| `sudo q hub info` | 查看客户端一键订阅 URL（含 v2rayNG 专用地址、手机一键导入页与深链）、其他 VPS 一键加入命令及服务状态 |
+| `sudo q hub qr` | 在终端生成手机扫码一键导入二维码（支持相机扫导入页一键唤起 v2rayNG / Clash，或 v2rayNG 直接扫订阅码） |
 | `sudo q hub update` | **一键汇总所有 YAML 并更新订阅**（刷新本机最新 YAML + 清理旧副本 + 热更新引擎并合并全部 `nodes/*.yaml` + 探活标出超时僵尸节点 + 重启服务刷新 ETag；对应菜单 `32 -> 4`） |
 | `sudo q hub merge` | 立即重新合并所有节点 YAML 生成 `/etc/q-plus-hub/merged.yaml`（若引擎更新会自动热重启服务） |
 | `sudo q hub nodes` | 查看已收录的远端 VPS 节点列表、来源 IP、更新时间，并支持删除下线节点 |
@@ -168,8 +170,9 @@ ssh -L 8888:127.0.0.1:8888 root@<VPS_IP>
 # 1. 验证汇总中心公网端口是否放行（返回 {"status": "ok"} 即畅通）
 curl -fsS http://<HUB_IP>:18888/health
 
-# 2. 检查订阅响应头（验证文件名 Q-PLUS.yaml 与 1 小时自动更新间隔）
+# 2. 检查订阅响应头（验证文件名 Q-PLUS.yaml 与 1 小时自动更新间隔；加 ?format=v2ray 可验证 v2rayNG Base64 订阅）
 curl -fsSI http://<HUB_IP>:18888/sub/<HUB_SUB_TOKEN>
+curl -fsSI "http://<HUB_IP>:18888/sub/<HUB_SUB_TOKEN>?format=v2ray"
 
 # 3. 查询当前已同步的所有 VPS 节点（JSON）
 curl -fsS -H "Authorization: Bearer <HUB_PUSH_TOKEN>" http://<HUB_IP>:18888/api/nodes
@@ -289,7 +292,7 @@ sudo tail -f /var/log/sb-autoupdate.log
 | :--- | :--- |
 | `/usr/local/bin/q-plus.sh`（软链 `q` / `Q`） | 脚本本体与快捷命令 |
 | `/etc/sing-box/` | `sing-box` 程序、分文件配置（`conf/` 权限 `700`，`inbounds.json` 权限 `600`）、节点链接（`url.txt`）、本地订阅（`sub.b64` / `clash-meta.yaml`）、同步配置（`sync.env`） |
-| `/etc/q-plus-hub/` | 多 VPS 汇总中心配置（`hub.env`）、各机节点目录（`nodes/`）与统一合并输出（`merged.yaml`，权限 `600`） |
+| `/etc/q-plus-hub/` | 多 VPS 汇总中心配置（`hub.env`）、各机节点目录（`nodes/`）与统一合并输出（`merged.yaml` / `merged.b64`，权限 `600`） |
 | `/opt/AdGuardHome/` | AdGuardHome 程序、配置及 API 凭据（`.agh.curlrc`，权限 `600`） |
 | `/etc/teleproxy/` | Teleproxy Docker 环境配置（`docker.env`）与连接链接（`url.txt`） |
 | `/usr/local/lib/sb/` | 自动更新脚本（`autoupdate.sh`）、DNS 看门狗（`dns-watchdog.sh`）与汇总中心引擎（`q-plus-hub.py`） |
